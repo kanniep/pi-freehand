@@ -18,7 +18,10 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	formatFullMeterLine,
+	formatFillPercent,
 	formatStatusLine,
+	getContextFillRatio,
+	type FreehandMeta,
 	type TranscriptEditEvent,
 	type TranscriptRevertEvent,
 	recordTurnUsage,
@@ -55,6 +58,20 @@ export function buildTranscriptSection(transcriptPath: string): string {
 		`Editable context log (JSONL, one JSON object with integer "id" per line): ${transcriptPath}`,
 		'Append {"replaces":[start,end],"role":"user","content":"..."} to replace or prune earlier entries without rewriting the file (omit "content" to drop; for one toolResult [id,id], omit "role" to keep pairing). Edits apply next turn.',
 	].join("\n");
+}
+
+/**
+ * Meter line with an explicit window-fill percentage: "[m] t6 ctx 131k/1.05M 12% (...)".
+ * Pure information, no rule — but on very large context windows the fill ratio is
+ * the signal that drives curation (FreeHand paper, arXiv:2612.02442: models prune
+ * at subtask boundaries once the meter shows pressure; a raw ctx/win pair on a
+ * 1M window reads as negligible and long-horizon sessions never prune).
+ */
+export function formatMeterWithFill(meta: FreehandMeta): string {
+	const base = formatStatusLine(meta);
+	const pct = formatFillPercent(getContextFillRatio(meta));
+	if (!pct) return base;
+	return base.replace(/^(.*?ctx [~\d.kM]+\/[\d.kM]+)/, "$1 " + pct);
 }
 
 export default function freehandMemoryExtension(pi: ExtensionAPI): void {
@@ -165,7 +182,7 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 		const editCheck = manager.detectAndApplyEdits(ctx.model);
 		if (editCheck.applied) pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
 
-		manager.appendTurn(assistant, event.toolResults, formatStatusLine(manager.meta));
+		manager.appendTurn(assistant, event.toolResults, formatMeterWithFill(manager.meta));
 
 		if (!manager.meta.editedPending) manager.markAccepted();
 		manager.saveState();
@@ -186,7 +203,7 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 							`Transcript: ${m.transcriptPath}`,
 							`Entries: ${m.getActiveEntries(ctx.model).length} active (${m.getLogRecordCount()} lines) · edits: ${m.meta.transcriptEdits} · reverts: ${m.meta.transcriptReverts}`,
 							`Telemetry: ${formatFullMeterLine(m.meta)}`,
-							`Model meter: ${formatStatusLine(m.meta)}`,
+							`Model meter: ${formatMeterWithFill(m.meta)}`,
 						].join("\n"),
 						"info",
 					);

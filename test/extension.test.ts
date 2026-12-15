@@ -11,7 +11,8 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
-import freehandMemoryExtension from "../extensions/index.ts";
+import freehandMemoryExtension, { buildTranscriptSection, formatMeterWithFill } from "../extensions/index.ts";
+import { createInitialMeta } from "../extensions/meter.ts";
 
 interface MockHarness {
 	handlers: Map<string, Array<(...args: any[]) => any>>;
@@ -87,6 +88,25 @@ function createMockHarness(cwd: string, sessionId: string): MockHarness {
 	freehandMemoryExtension(pi as any);
 	return harness;
 }
+
+describe("formatMeterWithFill", () => {
+	it("inserts the fill percentage after the ctx/window segment", () => {
+		const meta = createInitialMeta(1_050_000);
+		meta.turn = 6;
+		meta.lastContextTokens = 131_000;
+		meta.contextWindow = 1_050_000;
+		const line = formatMeterWithFill(meta);
+		assert.ok(line.includes("ctx 131k/1.05M 12%"), line);
+	});
+
+	it("leaves the meter unchanged when the context window is unknown", () => {
+		const meta = createInitialMeta(null);
+		meta.turn = 2;
+		meta.lastContextTokens = 90_000;
+		const line = formatMeterWithFill(meta);
+		assert.ok(!line.includes("%"), line);
+	});
+});
 
 describe("pi-freehand-memory extension lifecycle", () => {
 	it("injects a transcript prompt section without replacing the system prompt", async () => {

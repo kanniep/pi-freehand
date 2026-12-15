@@ -42,15 +42,18 @@ function getSessionDir(sessionId: string): string {
 }
 
 /**
- * Model-facing prompt section (~65 tokens). Injected via systemPromptOptions.sections:
+ * Model-facing prompt section (~55 tokens). Injected via systemPromptOptions.sections:
  * Pi diffs sections and appends only the changed one, so the normal Pi prompt,
  * tool declarations, and cache prefix stay intact.
+ *
+ * Per the FreeHand paper (arXiv:2612.02442), the section describes the mechanism
+ * only — no rules on when to prune. The per-turn [m] meter is the decision lever;
+ * models scale curation naturally with task horizon.
  */
 export function buildTranscriptSection(transcriptPath: string): string {
 	return [
 		`Editable context log (JSONL, one JSON object with integer "id" per line): ${transcriptPath}`,
 		'Append {"replaces":[start,end],"role":"user","content":"..."} to replace or prune earlier entries without rewriting the file (omit "content" to drop; for one toolResult [id,id], omit "role" to keep pairing). Edits apply next turn.',
-		"Prune entries you no longer need; keep tool-call/result pairs intact.",
 	].join("\n");
 }
 

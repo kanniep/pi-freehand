@@ -85,6 +85,7 @@ interface SessionReport {
 	perTurnCost: number | null;
 	gateHits: number;
 	errors: number;
+	errorTools: string;
 	recallCalls: number;
 	anomalies: string[];
 }
@@ -124,6 +125,7 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 	let gateHits = 0;
 	let errors = 0;
 	let recallCalls = 0;
+	const errorTools = new Map<string, number>();
 	const nextEntryId = st.nextEntryId ?? Number.POSITIVE_INFINITY;
 
 	for (const line of raw.split("\n")) {
@@ -157,7 +159,11 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 		}
 		// Recall calls are assistant toolCall records (compact JSON: "name":"compact_context").
 		if (line.includes('"name":"compact_context"') && line.includes('"recall"')) recallCalls += 1;
-		if (line.includes('"isError":true')) errors += 1;
+		if (line.includes('"isError":true')) {
+			errors += 1;
+			const tn = /"toolName":"([^"]+)"/.exec(line);
+			if (tn) errorTools.set(tn[1]!, (errorTools.get(tn[1]!) ?? 0) + 1);
+		}
 	}
 
 	const turns = st.turn ?? meters[meters.length - 1]?.turn ?? 0;
@@ -200,6 +206,11 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 		perTurnCost: totalCost != null && turns > 0 ? Math.round((totalCost / turns) * 1000) / 1000 : null,
 		gateHits,
 		errors,
+		errorTools: Array.from(errorTools.entries())
+			.sort((a, b) => b[1] - a[1])
+			.slice(0, 2)
+			.map(([n, c]) => n + " " + String(c))
+			.join(", "),
 		recallCalls,
 		anomalies,
 	};
@@ -253,7 +264,10 @@ function main(): void {
 	console.log("");
 	for (const r of reports) {
 		console.log(
-			r.id.slice(0, 8) + " [" + r.store + "]: recallCalls=" + String(r.recallCalls) + " isError=" + String(r.errors) + " total$=" + String(r.totalCost ?? "-"),
+			r.id.slice(0, 8) +
+				" [" + r.store + "]: recallCalls=" + String(r.recallCalls) +
+				" isError=" + String(r.errors) + (r.errorTools ? " (" + r.errorTools + ")" : "") +
+				" total$=" + String(r.totalCost ?? "-"),
 		);
 	}
 }

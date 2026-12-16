@@ -20,13 +20,18 @@ import { describe, it } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import sawtoothExtension, {
+	buildBreakEvenAdvisory,
+	buildOpportunisticNote,
 	buildCompactionLandmarks,
+	computeBreakEvenTurns,
+	computeStagedFoldFacts,
 	formatMeterWithFill,
 	isCompactingToolCall,
 	planSurgicalCuration,
 } from "../extensions/index.ts";
 import { createInitialMeta } from "../extensions/meter.ts";
 import { TranscriptManager } from "../extensions/transcript.ts";
+import type { ActiveEntry } from "../extensions/transcript.ts";
 
 interface MockHarness {
 	handlers: Map<string, Array<(...args: any[]) => any>>;
@@ -599,5 +604,61 @@ describe("pi-sawtooth extension lifecycle, compact_context & lossless recall", (
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
 			rmSync(root, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("break-even advisory & opportunistic nudge", () => {
+	const planStub = {
+		regime: "sawtooth-fold" as const,
+		estBreakEvenTurns: 2,
+		outputs: [],
+		subtasks: [],
+		protectedFromId: 40,
+		landmarks: "mode: sawtooth-fold",
+		suggestedCallArg: '{replaces:[start, end], summary:"..."}',
+	};
+
+	function fakeActiveEntry(id: number, role: string, chars: number): ActiveEntry {
+		return { id, message: { role } as never, record: { kind: "message", id, role, content: "x".repeat(chars) } } as never;
+	}
+
+	it("computeBreakEvenTurns follows Yang Eq. 2 (9x penalty at c = 0.1)", () => {
+		assert.equal(computeBreakEvenTurns(10_000, 0), 0);
+		assert.equal(computeBreakEvenTurns(10_000, 10_000), 9);
+		assert.equal(computeBreakEvenTurns(10_000, 90_000), 81);
+		assert.equal(computeBreakEvenTurns(0, 10_000), Number.POSITIVE_INFINITY);
+	});
+
+	it("computeStagedFoldFacts prices the cache-bust suffix from the earliest edit", () => {
+		const entries = [
+			fakeActiveEntry(1, "user", 4_000),
+			fakeActiveEntry(2, "toolResult", 40_000),
+			fakeActiveEntry(3, "user", 4_000),
+			fakeActiveEntry(4, "toolResult", 8_000),
+		];
+		const facts = computeStagedFoldFacts(entries, 2, 9_000);
+		assert.equal(facts.suffixRebuildTokens, 4_000);
+		assert.equal(facts.breakEvenTurns, 4);
+	});
+
+	it("buildBreakEvenAdvisory fires only past the 15-turn law", () => {
+		const good = { earliestId: 2, netSavedTokens: 9_000, suffixRebuildTokens: 4_000, breakEvenTurns: 4 };
+		assert.equal(buildBreakEvenAdvisory(good, null), null);
+		const bad = { earliestId: 2, netSavedTokens: 3_000, suffixRebuildTokens: 12_000, breakEvenTurns: 36 };
+		const advisory = buildBreakEvenAdvisory(bad, null);
+		assert.ok(advisory !== null && advisory.includes("break-even ~36t"));
+		assert.ok(!advisory.includes("sawtooth"));
+		const withAlt = buildBreakEvenAdvisory(bad, { ...planStub, suggestedCallArg: '{replaces:[10, 40], summary:"..."}' });
+		assert.ok(withAlt !== null && withAlt.includes("sawtooth fold"));
+		const placeholderAlt = buildBreakEvenAdvisory(bad, planStub);
+		assert.ok(placeholderAlt !== null && !placeholderAlt.includes("sawtooth"));
+	});
+
+	it("buildOpportunisticNote requires >=12k bulky tokens and a concrete plan", () => {
+		assert.equal(buildOpportunisticNote(planStub, 20_000), null);
+		const concrete = { ...planStub, suggestedCallArg: '{edits:[{replaces:[2, 2], summary:"..."}]}' };
+		assert.equal(buildOpportunisticNote(concrete, 5_000), null);
+		const note = buildOpportunisticNote(concrete, 20_000);
+		assert.ok(note !== null && note.includes("opportunistic (below gate)"));
 	});
 });

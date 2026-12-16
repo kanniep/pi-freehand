@@ -193,7 +193,7 @@ function isAlreadyCondensedSingleSummary(chunk: ActiveEntry[]): boolean {
 	return chunk.length === 1 && isCondensedSummaryEntry(chunk[0]!);
 }
 
-function computeBreakEvenTurns(netSavedTokens: number, suffixRebuildTokens: number): number {
+export function computeBreakEvenTurns(netSavedTokens: number, suffixRebuildTokens: number): number {
 	if (netSavedTokens <= 0) return Number.POSITIVE_INFINITY;
 	const penaltyFactor = (1 - CACHE_DISCOUNT_RATIO) / CACHE_DISCOUNT_RATIO; // 9x at c = 0.10
 	return Math.round(((penaltyFactor * Math.max(0, suffixRebuildTokens)) / netSavedTokens) * 10) / 10;
@@ -466,6 +466,74 @@ export function buildCompactionLandmarks(entries: ActiveEntry[], excessTokens?: 
 	return planSurgicalCuration(entries, excessTokens).landmarks;
 }
 
+export interface StagedFoldFacts {
+	earliestId: number;
+	netSavedTokens: number;
+	suffixRebuildTokens: number;
+	breakEvenTurns: number;
+}
+
+/**
+ * Break-even facts (Yang et al. Eq. 2) for a staged fold batch against the active entries:
+ * the cache-bust cost is the suffix from the earliest edited entry onward, minus what the fold frees.
+ */
+export function computeStagedFoldFacts(
+	entries: ActiveEntry[],
+	earliestId: number,
+	netSavedTokens: number,
+): StagedFoldFacts {
+	const suffixTokens = entries
+		.filter((e) => e.id >= earliestId)
+		.reduce((s, e) => s + estimateTokensFromChars(entryTextPreview(e).chars), 0);
+	const rebuild = Math.max(0, suffixTokens - netSavedTokens);
+	return {
+		earliestId,
+		netSavedTokens,
+		suffixRebuildTokens: rebuild,
+		breakEvenTurns: computeBreakEvenTurns(netSavedTokens, rebuild),
+	};
+}
+
+/**
+ * Advisory for a below-gate staged fold that fails the tail-surgical break-even law
+ * (R* > 15 turns): the fold is accepted, but the model is told a sawtooth fold to the
+ * hot tail frees more at the same cache-bust cost. Never fires when the gate is active
+ * (over 15%, any shave is acceptable) or when the fold already passes break-even.
+ */
+export function buildBreakEvenAdvisory(
+	facts: StagedFoldFacts,
+	alternative: SurgicalCurationPlan | null,
+): string | null {
+	if (!Number.isFinite(facts.breakEvenTurns)) return null;
+	if (facts.breakEvenTurns <= MAX_TAIL_SURGICAL_BREAKEVEN_TURNS) return null;
+	const alt =
+		alternative && !alternative.suggestedCallArg.includes("start, end")
+			? " A single sawtooth fold to the hot tail frees more at the same cache cost: compact_context(" +
+				alternative.suggestedCallArg +
+				")"
+			: "";
+	return (
+		"[m] advisory: this fold frees ~" + formatCompactTokens(facts.netSavedTokens) +
+		" but rebuilds ~" + formatCompactTokens(facts.suffixRebuildTokens) +
+		" of cached suffix (break-even ~" + String(facts.breakEvenTurns) +
+		"t > " + String(MAX_TAIL_SURGICAL_BREAKEVEN_TURNS) + "t)." + alt
+	);
+}
+
+/**
+ * Below-gate opportunistic nudge: folding bulky outputs is cheap even under budget
+ * (cached tokens still cost 0.1x each), so offer the planner's tail-surgical batch.
+ */
+export function buildOpportunisticNote(plan: SurgicalCurationPlan, bulkyTotalTokens: number): string | null {
+	if (bulkyTotalTokens < 12_000) return null;
+	if (plan.suggestedCallArg.includes("start, end")) return null;
+	return (
+		"[m] opportunistic (below gate): ~" + formatCompactTokens(bulkyTotalTokens) +
+		" of bulky outputs can fold cheaply (" + plan.landmarks +
+		") — cached tokens still cost 0.1x; optional compact_context(" + plan.suggestedCallArg + ")"
+	);
+}
+
 /**
  * Check whether a tool invocation performs mutating context curation (not a read-only recall).
  */
@@ -729,6 +797,27 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 						? ` (${Math.round(((staged.charsAfter - staged.charsBefore) / staged.charsBefore) * 100)}% chars, ~${formatCompactTokens(estimateTokensFromChars(Math.max(0, staged.charsBefore - staged.charsAfter)))} tok saved)`
 						: "";
 				let responseText = `Staged compaction ${rangeDesc}: ${staged.entriesBefore}->${staged.entriesAfter} entries${deltaPct}; applies next turn.`;
+				// Below-gate break-even advisory: accept the fold, but flag nibbles that
+				// fail Yang Eq. 2 (R* > 15t) and point at the sawtooth alternative.
+				const ratioNow = getContextFillRatio(m.meta);
+				if (ratioNow !== null && ratioNow < SOFT_BUDGET_RATIO) {
+					const activeEntries = m.getActiveEntries(ctx.model);
+					const earliestId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
+					const netSavedTok = estimateTokensFromChars(Math.max(0, staged.charsBefore - staged.charsAfter));
+					const facts = computeStagedFoldFacts(activeEntries, earliestId, netSavedTok);
+					const advisory = buildBreakEvenAdvisory(
+						facts,
+						planSurgicalCuration(
+							activeEntries,
+							Math.max(
+								4_000,
+								(m.meta.contextEstimate ?? m.meta.lastContextTokens) -
+									Math.round((m.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO),
+							),
+						),
+					);
+					if (advisory) responseText += "\n" + advisory;
+				}
 				if (Array.isArray(params.recall) && params.recall.length === 2) {
 					const recalled = m.recallEntries(params.recall[0]!, params.recall[1]!, {
 						grep: params.grep,
@@ -934,13 +1023,21 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const targetTok = Math.round((manager.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
 		const plan = overSoft ? planSurgicalCuration(activeBeforeTurn, excessTok) : null;
-		const statusLine = formatMeterWithFill(manager.meta, {
+		let statusLine = formatMeterWithFill(manager.meta, {
 			idSpan: [firstId, lastId],
 			nudge: overSoft,
 			turnsOverSoftBudget,
 			landmarks: plan?.landmarks,
 			suggestedCallArg: plan?.suggestedCallArg,
 		});
+		// Below-gate opportunistic nudge: bulky outputs are cheap to fold even under budget
+		// (cached tokens still cost 0.1x); offer the planner's batch from >=7.5% of window.
+		if (!overSoft && ratio !== null && ratio >= SOFT_BUDGET_RATIO * 0.5) {
+			const oppPlan = planSurgicalCuration(activeBeforeTurn, excessTok);
+			const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
+			const note = buildOpportunisticNote(oppPlan, bulkyTotal);
+			if (note) statusLine += "\n" + note;
+		}
 		manager.appendTurn(assistant, event.toolResults, statusLine);
 
 		if (!manager.meta.editedPending) manager.markAccepted();

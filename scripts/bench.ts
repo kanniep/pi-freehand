@@ -42,6 +42,8 @@ const SYSTEM_PROMPT_TOKENS = 2_000;
 const THRESHOLD_TOKENS = 64_000;
 const SOFT_BUDGET_RATIO = 0.15;
 const PLANNER_SUMMARY_TOKENS = 400;
+/** Per-call uncached prompt overhead (system sections, tool schemas, trailers) beyond compact JSONL. */
+const PROMPT_OVERHEAD_TOKENS = Number(process.env.BENCH_OVERHEAD_TOK ?? "1000");
 
 type Policy = "full" | "actual" | "immediate" | "threshold" | "planner";
 
@@ -205,7 +207,7 @@ export function simulate(recs: Rec[], policy: Policy, windowTokens: number): Sim
 						cached += sz;
 					}
 				}
-				const prompt = totalTokens();
+				const prompt = totalTokens() + PROMPT_OVERHEAD_TOKENS;
 				const uncached = Math.max(0, prompt - cached);
 				aggCost += CACHE_READ_WEIGHT * cached + uncached;
 				uncachedTotal += uncached;
@@ -272,6 +274,7 @@ export function main(): void {
 	let totImmediate = 0;
 	let totThreshold = 0;
 	const expensiveBySession = new Map<string, ExpensiveCall[]>();
+	const residuals: Array<{ id: string; perCall: number }> = [];
 
 	for (const s of sessions) {
 		const full = simulate(s.recs, "full", s.window);
@@ -285,6 +288,7 @@ export function main(): void {
 		totImmediate += immediate.aggCost;
 		totThreshold += threshold.aggCost;
 		if (actual.expensive.length > 0) expensiveBySession.set(s.id, actual.expensive);
+		residuals.push({ id: s.id, perCall: (s.realU - actual.uncachedTotal) / Math.max(1, actual.calls) });
 		const pct = (x: number) => (full.aggCost > 0 ? String(Math.round(((x - full.aggCost) / full.aggCost) * 100)) + "%" : "-");
 		rows.push([
 			s.id.slice(0, 8),
@@ -312,7 +316,12 @@ export function main(): void {
 		") | immediate " + (totImmediate / 1e6).toFixed(1) + "M (" + pctT(totImmediate) +
 		") | threshold " + (totThreshold / 1e6).toFixed(1) + "M (" + pctT(totThreshold) + ")",
 	);
-	console.log("(negative % = savings vs Full Context; token-equivalent cost units; planner summaries modeled at " + String(PLANNER_SUMMARY_TOKENS) + " tok)");
+	console.log("(negative % = savings vs Full Context; token-equivalent cost units; planner summaries modeled at " + String(PLANNER_SUMMARY_TOKENS) + " tok; per-call prompt overhead " + String(PROMPT_OVERHEAD_TOKENS) + " tok via BENCH_OVERHEAD_TOK)");
+
+	console.log(
+		"simU/realU residual per call (real - sim): " +
+			residuals.map((r) => r.id.slice(0, 8) + " " + (r.perCall >= 0 ? "+" : "") + Math.round(r.perCall) + "tok").join(", "),
+	);
 
 	if (expensiveBySession.size > 0) {
 		console.log("\nTop cache-bust calls (actual policy, uncached > 8k):");

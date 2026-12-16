@@ -70,6 +70,23 @@ export interface EditCheckResult {
 	errorNote?: string;
 }
 
+export interface SnappedSpan {
+	firstIdx: number;
+	lastIdx: number;
+	snappedStart: number;
+	snappedEnd: number;
+}
+
+export interface StageCompactionResult {
+	requestedRange: [number, number];
+	appliedRange: [number, number];
+	inPlaceToolTrim: boolean;
+	entriesBefore: number;
+	entriesAfter: number;
+	charsBefore: number;
+	charsAfter: number;
+}
+
 interface PersistedState {
 	meta: FreehandMeta;
 	sidecars: Record<number, StoredSidecar>;
@@ -267,6 +284,60 @@ export function coalesceConsecutiveUserMessages(messages: AgentMessage[]): Agent
 		out.push(msg);
 	}
 	return out;
+}
+
+/**
+ * Resolve [start, end] entry IDs onto chronological indices in `active`, and
+ * (unless `preserveExact` is set) expand boundaries so toolCall/toolResult groups
+ * are never split across a patch boundary.
+ */
+export function resolveSnappedSpan(
+	active: ActiveEntry[],
+	start: number,
+	end: number,
+	opts?: { preserveExact?: boolean },
+): SnappedSpan | null {
+	let firstIdx = -1;
+	let lastIdx = -1;
+	const exactStart = active.findIndex((e) => e.id === start);
+	const exactEnd = active.findIndex((e) => e.id === end);
+	if (exactStart >= 0 && exactEnd >= 0) {
+		firstIdx = Math.min(exactStart, exactEnd);
+		lastIdx = Math.max(exactStart, exactEnd);
+	} else {
+		const lo = Math.min(start, end);
+		const hi = Math.max(start, end);
+		for (let i = 0; i < active.length; i++) {
+			const id = active[i]!.id;
+			if (id >= lo && id <= hi) {
+				if (firstIdx === -1) firstIdx = i;
+				lastIdx = i;
+			}
+		}
+	}
+	if (firstIdx === -1 || lastIdx === -1) return null;
+
+	if (!opts?.preserveExact) {
+		while (firstIdx > 0 && active[firstIdx]!.message.role === "toolResult") {
+			firstIdx -= 1;
+		}
+		const lastMsg = active[lastIdx]!.message;
+		const lastHasToolCall =
+			lastMsg.role === "assistant" &&
+			(lastMsg as AssistantMessage).content.some((b) => b.type === "toolCall");
+		if (lastHasToolCall || lastMsg.role === "toolResult") {
+			while (lastIdx + 1 < active.length && active[lastIdx + 1]!.message.role === "toolResult") {
+				lastIdx += 1;
+			}
+		}
+	}
+
+	return {
+		firstIdx,
+		lastIdx,
+		snappedStart: active[firstIdx]!.id,
+		snappedEnd: active[lastIdx]!.id,
+	};
 }
 
 export function validateToolPairing(entries: ActiveEntry[]): string | null {
@@ -782,6 +853,70 @@ export class TranscriptManager {
 		return this.records.length;
 	}
 
+	/**
+	 * Validate, auto-snap to atomic tool-turn boundaries, check shrink budget, and
+	 * append a patch record to transcript.jsonl for adoption at turn end.
+	 */
+	public stageCompactionPatch(
+		input: { start: number; end: number; summary?: string },
+		activeModel?: Model<any>,
+	): StageCompactionResult {
+		const currentRecords = existsSync(this.transcriptPath)
+			? this.parseBuffer(readFileSync(this.transcriptPath))
+			: [...this.records];
+		const active = this.materialize(currentRecords, activeModel);
+		const trimmed = input.summary?.trim();
+		const hasSummary = Boolean(trimmed && trimmed.length > 0);
+
+		const singleIdx = input.start === input.end ? active.findIndex((e) => e.id === input.start) : -1;
+		const inPlaceToolTrim = singleIdx >= 0 && active[singleIdx]!.record.role === "toolResult" && hasSummary;
+
+		const span = resolveSnappedSpan(active, input.start, input.end, { preserveExact: inPlaceToolTrim });
+		if (!span) {
+			throw new Error(`replaces [${input.start},${input.end}] matched no active entries`);
+		}
+
+		const replacedEntries = active.slice(span.firstIdx, span.lastIdx + 1);
+		const charsBefore = measureTextAndImages(replacedEntries.map((e) => e.message)).chars;
+		const charsAfter = hasSummary ? measureTextAndImages([{ role: "user", content: trimmed!, timestamp: 0 }]).chars : 0;
+		if (hasSummary && charsAfter > charsBefore && charsAfter - charsBefore > 200) {
+			throw new Error(
+				`compaction grew replaced span (${charsBefore} -> ${charsAfter} chars); pass a shorter summary or widen [start, end]`,
+			);
+		}
+
+		const nextId = Math.max(
+			this.meta.nextEntryId,
+			currentRecords.reduce((a, r) => Math.max(a, r.id), -1) + 1,
+		);
+		const patchObj: Record<string, unknown> = {
+			replaces: [span.snappedStart, span.snappedEnd],
+		};
+		if (hasSummary) {
+			if (!inPlaceToolTrim) patchObj.role = "user";
+			patchObj.content = trimmed;
+		}
+
+		const candidatePatch = parseRawObject(patchObj, nextId);
+		const afterActive = this.materialize([...currentRecords, candidatePatch], activeModel, true);
+		const pairingErr = validateToolPairing(afterActive);
+		if (pairingErr) throw new Error(pairingErr);
+
+		const line = `${JSON.stringify(patchObj)}\n`;
+		if (existsSync(this.transcriptPath)) appendFileSync(this.transcriptPath, line, "utf8");
+		else writeFileSync(this.transcriptPath, line, "utf8");
+
+		return {
+			requestedRange: [input.start, input.end],
+			appliedRange: [span.snappedStart, span.snappedEnd],
+			inPlaceToolTrim,
+			entriesBefore: active.length,
+			entriesAfter: afterActive.length,
+			charsBefore,
+			charsAfter,
+		};
+	}
+
 	private drainNotes(statusLine?: string): string {
 		const notes = [...this.pendingNotes];
 		this.pendingNotes = [];
@@ -822,12 +957,29 @@ export class TranscriptManager {
 				active.push({ id: rec.id, record: rec, message: rehydrateMessage(rec, this.sidecars[rec.id], activeModel, this.cwd, this.imageMaxBytes) });
 				continue;
 			}
-			const matched = active.filter((e) => e.id >= rec.start && e.id <= rec.end);
-			if (matched.length === 0) {
+			const exactSingleIdx = rec.start === rec.end ? active.findIndex((e) => e.id === rec.start) : -1;
+			const rawSingle = exactSingleIdx >= 0 ? active[exactSingleIdx]! : null;
+			const isSingleToolTrim =
+				rawSingle !== null &&
+				rawSingle.record.role === "toolResult" &&
+				rec.replacements.length === 1 &&
+				(!rec.replacements[0]!.role || rec.replacements[0]!.role === "toolResult");
+			const isBareSingleDrop = rawSingle !== null && rec.replacements.length === 0;
+			const hasExplicitToolItems = rec.replacements.some(
+				(r) =>
+					r.role === "toolResult" ||
+					(r.role === "assistant" &&
+						Array.isArray(r.content) &&
+						r.content.some((b) => isObj(b) && b.type === "toolCall")),
+			);
+			const span = resolveSnappedSpan(active, rec.start, rec.end, {
+				preserveExact: isSingleToolTrim || isBareSingleDrop || hasExplicitToolItems,
+			});
+			if (!span) {
 				if (strictPatches) throw new Error(`replaces [${rec.start},${rec.end}] matched no active entries`);
 				continue;
 			}
-			const single = matched.length === 1 ? matched[0]! : null;
+			const single = span.firstIdx === span.lastIdx ? active[span.firstIdx]! : null;
 			const inserted: ActiveEntry[] = rec.replacements.map((rep) => {
 				const keepTool = !rep.role && single?.record.role === "toolResult";
 				const msgRec: TranscriptMessageRecord = {
@@ -841,13 +993,7 @@ export class TranscriptManager {
 				};
 				return { id: rec.id, record: msgRec, message: rehydrateMessage(msgRec, undefined, activeModel, this.cwd, this.imageMaxBytes) };
 			});
-			let spliced = false;
-			active = active.flatMap((entry) => {
-				if (entry.id < rec.start || entry.id > rec.end) return [entry];
-				if (spliced) return [];
-				spliced = true;
-				return inserted;
-			});
+			active = [...active.slice(0, span.firstIdx), ...inserted, ...active.slice(span.lastIdx + 1)];
 		}
 		return active;
 	}

@@ -45,6 +45,15 @@ const EDIT_RE = /\[m\] edit \[(\d+)\.\.(\d+)\]: (\d+)->(\d+) \(~?([\d.kM]+)->~?(
 const GATE_RE = /\"text\":\"\[m\] (?:CURATE GATE|Context hard gate|Context curation required)|\"content\":\"\[m\] (?:CURATE GATE|Context hard gate|Context curation required)/;
 // Coaching notes ride user-role meter trailers (assistant prose may quote them — never scanned).
 const NOTE_RE = /\[m\] (advisory|opportunistic|escalation)/g;
+// Error taxonomy: syntax errors are pre-flight-able; ref/type, arg, timeout, notfound and
+// the rest are runtime/tool failures inside scripts (measured: ~27% syntax across sessions).
+const ERROR_KINDS: Array<[string, RegExp]> = [
+	["syntax", /SyntaxError/],
+	["ref/type", /ReferenceError|TypeError|Cannot read|is not a function/],
+	["arg", /Invalid tool input|Unexpected token|Validation/],
+	["timeout", /timed? ?out|Timeout/],
+	["notfound", /ENOENT|no such file|not found/],
+];
 
 export interface MeterSample {
 	turn: number;
@@ -89,6 +98,7 @@ interface SessionReport {
 	noteCounts: Record<string, number>;
 	notesActed: number;
 	errors: number;
+	errorKinds: string;
 	errorTools: string;
 	recallCalls: number;
 	anomalies: string[];
@@ -133,6 +143,7 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 	let errors = 0;
 	let recallCalls = 0;
 	const errorTools = new Map<string, number>();
+	const errorKinds = new Map<string, number>();
 	const nextEntryId = st.nextEntryId ?? Number.POSITIVE_INFINITY;
 
 	for (const line of raw.split("\n")) {
@@ -177,6 +188,12 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 			errors += 1;
 			const tn = /"toolName":"([^"]+)"/.exec(line);
 			if (tn) errorTools.set(tn[1]!, (errorTools.get(tn[1]!) ?? 0) + 1);
+			for (const [kind, pat] of ERROR_KINDS) {
+				if (pat.test(line)) {
+					errorKinds.set(kind, (errorKinds.get(kind) ?? 0) + 1);
+					break;
+				}
+			}
 		}
 	}
 
@@ -197,6 +214,15 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 	const noteCounts: Record<string, number> = {};
 	for (const n of noteEvents) noteCounts[n.type] = (noteCounts[n.type] ?? 0) + 1;
 	const notesActed = noteEvents.filter((n) => foldTurns.some((t) => t >= n.turn && t <= n.turn + 6)).length;
+
+	const classified = Array.from(errorKinds.values()).reduce((s, x) => s + x, 0);
+	const errorKindsStr =
+		classified > 0 || errors > 0
+			? Array.from(errorKinds.entries())
+					.sort((a, b) => b[1] - a[1])
+					.map(([k, c]) => k + " " + String(c))
+					.join(", ") + (errors > classified ? (classified > 0 ? ", " : "") + "other " + String(errors - classified) : "")
+			: "";
 
 	const anomalies: string[] = [];
 	if ((st.transcriptReverts ?? 0) > 0) anomalies.push("reverts=" + String(st.transcriptReverts));
@@ -226,6 +252,7 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 		noteCounts,
 		notesActed,
 		errors,
+		errorKinds: errorKindsStr,
 		errorTools: Array.from(errorTools.entries())
 			.sort((a, b) => b[1] - a[1])
 			.slice(0, 2)
@@ -293,7 +320,7 @@ function main(): void {
 		console.log(
 			r.id.slice(0, 8) +
 				" [" + r.store + "]: recallCalls=" + String(r.recallCalls) +
-				" isError=" + String(r.errors) + (r.errorTools ? " (" + r.errorTools + ")" : "") +
+				" isError=" + String(r.errors) + (r.errorTools ? " (" + r.errorTools + ": " + r.errorKinds + ")" : "") +
 				notesStr +
 				" total$=" + String(r.totalCost ?? "-"),
 		);

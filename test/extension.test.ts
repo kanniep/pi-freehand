@@ -45,8 +45,7 @@ function createMockHarness(cwd: string, sessionId: string): MockHarness {
 	const commands = new Map<string, any>();
 	const toolsMap = new Map<string, any>();
 	const entries: Array<{ type: string; customType?: string; data?: unknown }> = [];
-	const notifications: Array<{ message: string; level: string }>;
-	notifications = [];
+	const notifications: Array<{ message: string; level: string }> = [];
 	const branchMessages: AgentMessage[] = [];
 
 	const pi = {
@@ -262,7 +261,7 @@ describe("formatMeterWithFill & cache-optimal two-regime planner", () => {
 			const entries = mgr.getActiveEntries();
 
 			const plan = planSurgicalCuration(entries, 45_000);
-			const lm = buildCompactionLandmarks(entries);
+			const lm = buildCompactionLandmarks(entries, 45_000);
 			assert.equal(plan.regime, "sawtooth-fold", JSON.stringify(plan));
 			// Starts at #1 (keeps #0 summary cached!), folds through hotTailCutoff (NOT an early-head [#1..#9] nibble!)
 			assert.ok(plan.suggestedCallArg.startsWith("{replaces:[1, "), plan.suggestedCallArg);

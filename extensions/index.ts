@@ -238,13 +238,13 @@ export function planSurgicalCuration(entries: ActiveEntry[], excessTokens = 25_0
 	const foldStartIdx =
 		preservedSummaryToks > MAX_PRESERVED_SUMMARY_TOKENS ? 0 : Math.min(preservedPrefixIdx, Math.max(0, curatable.length - 1));
 
-	// 1. Bulky stale toolResults in curatable region (index >= foldStartIdx)
+	// 1. Bulky outlier toolResults (>=3k tokens / 12k chars) in curatable region (index >= foldStartIdx)
 	const allBulkyOutputs: SurgicalOutputCandidate[] = [];
 	for (let i = foldStartIdx; i < curatable.length; i++) {
 		const e = curatable[i]!;
 		if (e.record.role !== "toolResult") continue;
 		const chars = entryTextPreview(e).chars;
-		if (chars >= 2_000) {
+		if (chars >= 12_000) {
 			allBulkyOutputs.push({ id: e.id, idx: i, estTokens: estimateTokensFromChars(chars) });
 		}
 	}
@@ -313,7 +313,13 @@ export function planSurgicalCuration(entries: ActiveEntry[], excessTokens = 25_0
 	}
 
 	// 3. Evaluate Regime 1 (Tail-Surgical) vs Regime 2 (Sawtooth Batch Fold up to Hot Tail)
-	const minUsefulSave = Math.min(Math.max(3_000, Math.round(excessTokens * 0.45)), 12_000);
+	// Note: when stacked leading summaries exceed 18k tokens (AgentFold cap), skip Regime 1 so
+	// Regime 2 consolidates the stacked summaries + completed prefix in one multi-scale rollup.
+	const needsSummaryRollup = preservedSummaryToks > MAX_PRESERVED_SUMMARY_TOKENS;
+	// Tail-surgical must clear >=80% of excessTokens in <=3 outlier outputs (or 1 tail subtask) while
+	// keeping >=55% of context cached; otherwise a single Regime 2 sawtooth fold strictly dominates.
+	const minSurgicalSave = Math.max(8_000, Math.round(excessTokens * 0.80));
+	const minPreservedPrefixRatio = 0.55;
 
 	interface CandidateBatch {
 		callArg: string;
@@ -325,64 +331,66 @@ export function planSurgicalCuration(entries: ActiveEntry[], excessTokens = 25_0
 
 	const tailCandidates: CandidateBatch[] = [];
 
-	// 3a. Tail-anchored bulky output batches: starting at output k, sweep all bulky outputs >= k.idx (CADOC Eq. 14)
-	for (const anchor of allBulkyOutputs) {
-		const preservedPrefix = totalToks - suffixToksFrom(anchor.idx);
-		// Must preserve a meaningful cached prefix (or preserved summary at #0 when total context is small)
-		if (preservedPrefix < 6_000 && anchor.idx <= foldStartIdx) continue;
-		const swept = allBulkyOutputs
-			.filter((o) => o.idx >= anchor.idx)
-			.sort((a, b) => a.idx - b.idx)
-			.slice(0, 6);
-		const grossRemoved = swept.reduce((s, o) => s + o.estTokens, 0);
-		const estSummary = swept.length * 120;
-		const netSaved = Math.max(0, grossRemoved - estSummary);
-		const rebuildSuffix = Math.max(0, suffixToksFrom(anchor.idx) - netSaved);
-		const rStar = computeBreakEvenTurns(netSaved, rebuildSuffix);
-		if (
-			netSaved >= minUsefulSave &&
-			rebuildSuffix <= MAX_TAIL_SURGICAL_REBUILD_TOKENS &&
-			rStar <= MAX_TAIL_SURGICAL_BREAKEVEN_TURNS
-		) {
-			const callArg =
-				swept.length === 1
-					? `{replaces:[${swept[0]!.id}, ${swept[0]!.id}], summary:"..."}`
-					: `{edits:[${swept.map((o) => `{replaces:[${o.id}, ${o.id}], summary:"..."}`).join(", ")}]}`;
-			tailCandidates.push({
-				callArg,
-				netSaved,
-				rebuildSuffix,
-				breakEvenTurns: rStar,
-				preservedPrefix,
-			});
+	if (!needsSummaryRollup) {
+		// 3a. Tail-anchored outlier output batches (1-3 bulky dumps): keep >=55% of context cached
+		for (const anchor of allBulkyOutputs) {
+			const preservedPrefix = totalToks - suffixToksFrom(anchor.idx);
+			if (preservedPrefix < totalToks * minPreservedPrefixRatio) continue;
+			const swept = allBulkyOutputs
+				.filter((o) => o.idx >= anchor.idx)
+				.sort((a, b) => a.idx - b.idx)
+				.slice(0, 3);
+			const grossRemoved = swept.reduce((s, o) => s + o.estTokens, 0);
+			const estSummary = swept.length * 120;
+			const netSaved = Math.max(0, grossRemoved - estSummary);
+			const rebuildSuffix = Math.max(0, suffixToksFrom(anchor.idx) - netSaved);
+			const rStar = computeBreakEvenTurns(netSaved, rebuildSuffix);
+			if (
+				netSaved >= minSurgicalSave &&
+				rebuildSuffix <= MAX_TAIL_SURGICAL_REBUILD_TOKENS &&
+				rStar <= MAX_TAIL_SURGICAL_BREAKEVEN_TURNS
+			) {
+				const callArg =
+					swept.length === 1
+						? `{replaces:[${swept[0]!.id}, ${swept[0]!.id}], summary:"..."}`
+						: `{edits:[${swept.map((o) => `{replaces:[${o.id}, ${o.id}], summary:"..."}`).join(", ")}]}`;
+				tailCandidates.push({
+					callArg,
+					netSaved,
+					rebuildSuffix,
+					breakEvenTurns: rStar,
+					preservedPrefix,
+				});
+			}
 		}
-	}
 
-	// 3b. Tail-anchored completed subtask fold: fold [subtask_k .. cutIdx] when subtask_k sits after a cached prefix
-	for (const sub of subtasks) {
-		if (sub.startIdx <= foldStartIdx && preservedSummaryToks < 1_000) continue;
-		const preservedPrefix = totalToks - suffixToksFrom(sub.startIdx);
-		if (preservedPrefix < 8_000 && sub.startIdx <= foldStartIdx) continue;
-		// Per CADOC Eq. 14, once breaking at sub.startIdx, folding through cutIdx costs 0 extra cache break!
-		const endEntry = curatable[curatable.length - 1]!;
-		const grossRemoved = suffixToksFrom(sub.startIdx) - suffixToksFrom(cutIdx + 1);
-		const estSummary = Math.min(1_800, Math.max(300, Math.round(grossRemoved * 0.08)));
-		const netSaved = Math.max(0, grossRemoved - estSummary);
-		const rebuildSuffix = Math.max(0, suffixToksFrom(cutIdx + 1) + estSummary);
-		const rStar = computeBreakEvenTurns(netSaved, rebuildSuffix);
-		if (
-			netSaved >= minUsefulSave &&
-			rebuildSuffix <= MAX_TAIL_SURGICAL_REBUILD_TOKENS &&
-			rStar <= MAX_TAIL_SURGICAL_BREAKEVEN_TURNS &&
-			preservedPrefix >= 12_000
-		) {
-			tailCandidates.push({
-				callArg: `{replaces:[${sub.startId}, ${endEntry.id}], summary:"..."}`,
-				netSaved,
-				rebuildSuffix,
-				breakEvenTurns: rStar,
-				preservedPrefix,
-			});
+		// 3b. Tail-most single exploratory subtask fold: when the latest completed subtask alone covers
+		// >=75% of excessTokens while keeping >=55% of total context cached before it.
+		// (If folding would reach back across multiple older subtasks, Regime 2 sawtooth-fold dominates
+		// because moving startId earlier adds 0 uncached suffix tokens while freeing all older bloat.)
+		const tailSub = subtasks.length >= 2 ? subtasks[subtasks.length - 1] : undefined;
+		if (tailSub) {
+			const preservedPrefix = totalToks - suffixToksFrom(tailSub.startIdx);
+			const endEntry = curatable[curatable.length - 1]!;
+			const grossRemoved = suffixToksFrom(tailSub.startIdx) - suffixToksFrom(cutIdx + 1);
+			const estSummary = Math.min(1_800, Math.max(300, Math.round(grossRemoved * 0.08)));
+			const netSaved = Math.max(0, grossRemoved - estSummary);
+			const rebuildSuffix = Math.max(0, suffixToksFrom(cutIdx + 1) + estSummary);
+			const rStar = computeBreakEvenTurns(netSaved, rebuildSuffix);
+			if (
+				preservedPrefix >= totalToks * minPreservedPrefixRatio &&
+				netSaved >= minSurgicalSave &&
+				rebuildSuffix <= MAX_TAIL_SURGICAL_REBUILD_TOKENS &&
+				rStar <= MAX_TAIL_SURGICAL_BREAKEVEN_TURNS
+			) {
+				tailCandidates.push({
+					callArg: `{replaces:[${tailSub.startId}, ${endEntry.id}], summary:"..."}`,
+					netSaved,
+					rebuildSuffix,
+					breakEvenTurns: rStar,
+					preservedPrefix,
+				});
+			}
 		}
 	}
 
@@ -441,8 +449,8 @@ export function planSurgicalCuration(entries: ActiveEntry[], excessTokens = 25_0
 	};
 }
 
-export function buildCompactionLandmarks(entries: ActiveEntry[]): string {
-	return planSurgicalCuration(entries).landmarks;
+export function buildCompactionLandmarks(entries: ActiveEntry[], excessTokens?: number): string {
+	return planSurgicalCuration(entries, excessTokens).landmarks;
 }
 
 /**

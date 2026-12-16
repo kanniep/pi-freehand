@@ -1,17 +1,19 @@
 /**
- * pi-freehand-memory — Incremental FreeHand + CLM + CTXAgent curation for standard Pi.
+ * pi-freehand-memory — Cache-optimal self-managed context for standard Pi.
  *
- * Fork of xiyanzhou/pi-freehand (MIT), combining:
- * - Append-only editable transcript.jsonl + auto-snapped tool-pair boundaries.
- * - Native compact_context tool supporting single or batch surgical edits
- *   (replaces or edits:[...]) with CLM shrink-guard validation.
- * - Incremental working-set curation starting at 15% of window:
- *   * Surfaces surgical bulky-output trims ([id,id]) and single completed-subtask
- *     spans ([start,end]) while protecting the ~25-30k recent active tail and
- *     preserving cached prefixes (never nudging [0..end] full wipes).
- *   * Enforces a surgical prune if >=15% goes uncurated for 3 consecutive turns
- *     (or hits the 20% hard ceiling), with anti-deadlock grace bypasses.
- * - Revert-to-last-good when the provider rejects an edited transcript.
+ * Synthesizes findings from:
+ * - FreeHand (Microsoft, arXiv:2612.02442): mutable append-only transcript + [m] meter
+ *   with two optimal curation modes: tail-surgical pruning & sawtooth milestone folds.
+ * - Context Language Models / CLM (Meta/MIT/UW, arXiv:2609.37725): visible turn IDs,
+ *   budget-denominated meter, shrink gate, and prefix-cache suffix awareness.
+ * - Context Has a Price (Yang et al., arXiv:2611.22238): prefix-cache break-even law
+ *   R* = ((1 - c) * S_after) / (c * B_net) and 4 actionable summary anchors to stop
+ *   1.5-3.0x file/command re-acquisition loops.
+ * - CADOC (Yao et al., arXiv:2609.37012) & ACM (CMU/Meta, arXiv:2607.23809): batch
+ *   pending replacements up to the protected Hot Tail once the cache frontier breaks,
+ *   plus lossless on-demand recall of archived raw entries by ID.
+ * - AgentFold (ICLR 2026, arXiv:2510.24699) & TokenPilot (arXiv:2606.17016):
+ *   multi-scale summary consolidation and byte-identical prompt prefixes.
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -37,12 +39,16 @@ const EDIT_ENTRY_TYPE = "freehand-memory-edit";
 const REVERT_ENTRY_TYPE = "freehand-memory-revert";
 
 export const SOFT_BUDGET_RATIO = 0.15;
-export const TARGET_POST_PRUNE_RATIO = 0.12;
+export const TARGET_POST_PRUNE_RATIO = 0.11;
 export const HARD_GATE_RATIO = 0.20;
 export const OVER_BUDGET_GRACE_TURNS = 3;
 
-const PROTECTED_TAIL_CHARS = 100_000; // ~25-30k tokens of recent active work kept untouched
+const PROTECTED_TAIL_CHARS = 96_000; // ~24k tokens Hot Tail (CADOC T_hot) kept raw & untouched
 const MIN_PROTECTED_TAIL_ENTRIES = 6;
+const MAX_PRESERVED_SUMMARY_TOKENS = 18_000; // AgentFold multi-scale rollup cap for stacked summaries
+const CACHE_DISCOUNT_RATIO = 0.10; // Conservative c = cache_read / uncached price ratio (0.05-0.10 across frontier APIs)
+const MAX_TAIL_SURGICAL_BREAKEVEN_TURNS = 15; // Yang et al. Eq. 2: R* <= 15 turns
+const MAX_TAIL_SURGICAL_REBUILD_TOKENS = 38_000; // Max S_after for tail-surgical before sawtooth fold dominates
 const POST_EDIT_GRACE_TURNS = 2;
 const MAX_CONSECUTIVE_BLOCKED_TURNS = 2;
 
@@ -97,8 +103,8 @@ function snapCutoffBackward(entries: ActiveEntry[], idx: number): number {
 
 /**
  * Compute the highest index in entries eligible for curation, protecting
- * both >=MIN_PROTECTED_TAIL_ENTRIES recent entries and ~25-30k tokens of active
- * tail (capped at 45% of total chars so smaller contexts still expose a prefix).
+ * both >=MIN_PROTECTED_TAIL_ENTRIES recent entries and ~24k tokens of active
+ * Hot Tail (capped at 45% of total chars so smaller contexts still expose a prefix).
  */
 export function computeSafeCutoffIndex(entries: ActiveEntry[]): number {
 	if (entries.length <= 3) return -1;
@@ -127,6 +133,8 @@ export function computeSafeCutoffId(entries: ActiveEntry[]): number | null {
 export interface SurgicalSubtaskCandidate {
 	startId: number;
 	endId: number;
+	startIdx: number;
+	endIdx: number;
 	entryCount: number;
 	estTokens: number;
 	label: string;
@@ -134,39 +142,72 @@ export interface SurgicalSubtaskCandidate {
 
 export interface SurgicalOutputCandidate {
 	id: number;
+	idx: number;
 	estTokens: number;
 }
 
+export type CurationRegime = "tail-surgical" | "sawtooth-fold";
+
 export interface SurgicalCurationPlan {
+	regime: CurationRegime;
+	estBreakEvenTurns: number | null;
 	outputs: SurgicalOutputCandidate[];
 	subtasks: SurgicalSubtaskCandidate[];
 	protectedFromId: number | null;
 	landmarks: string;
-	/** Ready-to-paste argument literal for compact_context(...) targeting surgical trims (never a blind [0..end] wipe). */
+	/** Cache-optimal ready-to-paste argument literal for compact_context(...). */
 	suggestedCallArg: string;
 }
 
-function isAlreadyCondensedSingleSummary(chunk: ActiveEntry[]): boolean {
-	if (chunk.length !== 1) return false;
-	const only = chunk[0]!;
-	if (only.record.role !== "user") return false;
-	const { text, chars } = entryTextPreview(only);
+function isCondensedSummaryEntry(entry: ActiveEntry): boolean {
+	if (entry.record.role !== "user") return false;
+	const { text, chars } = entryTextPreview(entry);
 	const trimmed = text.trimStart();
-	if (chars < 6_000 && (trimmed.startsWith("[Condensed") || trimmed.startsWith("(Session") || trimmed.startsWith("## Session"))) {
+	if (
+		chars < 28_000 &&
+		(trimmed.startsWith("[Condensed") ||
+			trimmed.startsWith("[Compacted") ||
+			trimmed.startsWith("(Session") ||
+			trimmed.startsWith("## Session") ||
+			trimmed.includes("recall via compact_context"))
+	) {
 		return true;
 	}
-	return chars < 1_600;
+	return false;
+}
+
+function isAlreadyCondensedSingleSummary(chunk: ActiveEntry[]): boolean {
+	return chunk.length === 1 && isCondensedSummaryEntry(chunk[0]!);
+}
+
+function computeBreakEvenTurns(netSavedTokens: number, suffixRebuildTokens: number): number {
+	if (netSavedTokens <= 0) return Number.POSITIVE_INFINITY;
+	const penaltyFactor = (1 - CACHE_DISCOUNT_RATIO) / CACHE_DISCOUNT_RATIO; // 9x at c = 0.10
+	return Math.round(((penaltyFactor * Math.max(0, suffixRebuildTokens)) / netSavedTokens) * 10) / 10;
 }
 
 /**
- * Analyze curatable prefix (excluding the protected ~25-30k active tail) and identify
- * surgical targets: bulky stale toolResults ([id,id]) and individual completed subtask
- * spans ([start,end]), skipping already-compact single-entry summaries so cached
- * prefixes stay untouched.
+ * Cache-optimal two-regime curation planner:
+ *
+ * 1. Regime 1 ("tail-surgical", FreeHand Fig. 7a/b + Yang et al. Eq. 2 + CADOC Eq. 14):
+ *    When bulky stale toolResults or a recent completed subtask sit near the tail
+ *    such that suffix rebuild S_after <= 38k tokens and break-even R* <= 15 turns,
+ *    prune from that tail point (sweeping any later bulky toolResults into the same
+ *    batch at zero extra cache break), keeping the entire earlier prefix 100% cached.
+ *
+ * 2. Regime 2 ("sawtooth-fold", FreeHand Fig. 6b + CADOC Eq. 14 + CLM + AgentFold):
+ *    When bloat is distributed across the prefix so reaching back would invalidate
+ *    >38k of suffix anyway (making an early-head single-subtask nibble a cache-bust
+ *    trap!), fold the entire uncompacted prefix [foldStart..hotTailCutoff] in one
+ *    sawtooth batch (R* ~ 1.5-2.5 turns), keeping leading summaries (<18k tok) cached
+ *    and keeping the ~24k Hot Tail verbatim. If stacked leading summaries exceed 18k
+ *    tokens across many cycles, roll them into the sawtooth fold (AgentFold).
  */
 export function planSurgicalCuration(entries: ActiveEntry[], excessTokens = 25_000): SurgicalCurationPlan {
 	if (entries.length === 0) {
 		return {
+			regime: "sawtooth-fold",
+			estBreakEvenTurns: null,
 			outputs: [],
 			subtasks: [],
 			protectedFromId: null,
@@ -175,61 +216,87 @@ export function planSurgicalCuration(entries: ActiveEntry[], excessTokens = 25_0
 		};
 	}
 
+	const entryToks = entries.map((e) => estimateTokensFromChars(entryTextPreview(e).chars));
+	const totalToks = entryToks.reduce((a, b) => a + b, 0);
+	const suffixToksFrom = (startIdx: number): number => {
+		let sum = 0;
+		for (let i = Math.max(0, startIdx); i < entryToks.length; i++) sum += entryToks[i]!;
+		return sum;
+	};
+
 	const cutIdx = computeSafeCutoffIndex(entries);
 	const curatable = cutIdx >= 0 ? entries.slice(0, cutIdx + 1) : [];
 	const protectedFromId = cutIdx >= 0 && cutIdx + 1 < entries.length ? entries[cutIdx + 1]!.id : null;
 
-	// 1. Bulky stale toolResults in curatable prefix
-	const outputs: SurgicalOutputCandidate[] = curatable
-		.filter((e) => e.record.role === "toolResult")
-		.map((e) => ({ id: e.id, chars: entryTextPreview(e).chars }))
-		.filter((x) => x.chars >= 2_000)
-		.sort((a, b) => b.chars - a.chars)
-		.slice(0, 3)
-		.map((x) => ({ id: x.id, estTokens: estimateTokensFromChars(x.chars) }));
+	// Determine how many leading condensed summaries to preserve vs consolidate (AgentFold cap).
+	let preservedPrefixIdx = 0;
+	let preservedSummaryToks = 0;
+	while (preservedPrefixIdx < curatable.length && isCondensedSummaryEntry(curatable[preservedPrefixIdx]!)) {
+		preservedSummaryToks += entryToks[preservedPrefixIdx]!;
+		preservedPrefixIdx += 1;
+	}
+	const foldStartIdx =
+		preservedSummaryToks > MAX_PRESERVED_SUMMARY_TOKENS ? 0 : Math.min(preservedPrefixIdx, Math.max(0, curatable.length - 1));
 
-	// 2. Partition curatable prefix into discrete user-turn / subtask chunks
-	const rawChunks: ActiveEntry[][] = [];
-	let current: ActiveEntry[] = [];
-	for (const e of curatable) {
-		const preview = entryTextPreview(e);
-		const isRealUserTurn = e.record.role === "user" && !preview.text.trimStart().startsWith("[m] ");
-		if (isRealUserTurn && current.length > 0) {
-			rawChunks.push(current);
-			current = [e];
-		} else {
-			current.push(e);
+	// 1. Bulky stale toolResults in curatable region (index >= foldStartIdx)
+	const allBulkyOutputs: SurgicalOutputCandidate[] = [];
+	for (let i = foldStartIdx; i < curatable.length; i++) {
+		const e = curatable[i]!;
+		if (e.record.role !== "toolResult") continue;
+		const chars = entryTextPreview(e).chars;
+		if (chars >= 2_000) {
+			allBulkyOutputs.push({ id: e.id, idx: i, estTokens: estimateTokensFromChars(chars) });
 		}
 	}
-	if (current.length > 0) rawChunks.push(current);
+	const outputs = [...allBulkyOutputs].sort((a, b) => b.estTokens - a.estTokens).slice(0, 3);
 
-	// Group tiny adjacent conversational turns (<6k chars) into natural milestone subtasks (~6k-35k tokens)
-	// while keeping already-condensed summary entries isolated so we skip re-wiping cached prefixes.
-	const mergedChunks: ActiveEntry[][] = [];
+	// 2. Partition curatable region from foldStartIdx into discrete user-turn / subtask chunks
+	const rawChunks: Array<{ entries: ActiveEntry[]; startIdx: number; endIdx: number }> = [];
+	let curEntries: ActiveEntry[] = [];
+	let curStart = foldStartIdx;
+	for (let i = foldStartIdx; i < curatable.length; i++) {
+		const e = curatable[i]!;
+		const preview = entryTextPreview(e);
+		const isRealUserTurn = e.record.role === "user" && !preview.text.trimStart().startsWith("[m] ");
+		if (isRealUserTurn && curEntries.length > 0) {
+			rawChunks.push({ entries: curEntries, startIdx: curStart, endIdx: i - 1 });
+			curEntries = [e];
+			curStart = i;
+		} else {
+			if (curEntries.length === 0) curStart = i;
+			curEntries.push(e);
+		}
+	}
+	if (curEntries.length > 0) {
+		rawChunks.push({ entries: curEntries, startIdx: curStart, endIdx: curatable.length - 1 });
+	}
+
+	const mergedChunks: Array<{ entries: ActiveEntry[]; startIdx: number; endIdx: number }> = [];
 	const TARGET_SUBTASK_CHARS = 140_000;
 	for (const ch of rawChunks) {
-		if (isAlreadyCondensedSingleSummary(ch)) {
+		if (isAlreadyCondensedSingleSummary(ch.entries)) {
 			mergedChunks.push(ch);
 			continue;
 		}
-		const chChars = ch.reduce((s, e) => s + entryTextPreview(e).chars, 0);
+		const chChars = ch.entries.reduce((s, e) => s + entryTextPreview(e).chars, 0);
 		const prev = mergedChunks[mergedChunks.length - 1];
-		if (prev && !isAlreadyCondensedSingleSummary(prev)) {
-			const prevChars = prev.reduce((s, e) => s + entryTextPreview(e).chars, 0);
+		if (prev && !isAlreadyCondensedSingleSummary(prev.entries)) {
+			const prevChars = prev.entries.reduce((s, e) => s + entryTextPreview(e).chars, 0);
 			if (prevChars < 24_000 && prevChars + chChars <= TARGET_SUBTASK_CHARS) {
-				prev.push(...ch);
+				prev.entries.push(...ch.entries);
+				prev.endIdx = ch.endIdx;
 				continue;
 			}
 		}
-		mergedChunks.push([...ch]);
+		mergedChunks.push({ entries: [...ch.entries], startIdx: ch.startIdx, endIdx: ch.endIdx });
 	}
 
 	const subtasks: SurgicalSubtaskCandidate[] = [];
 	for (const ch of mergedChunks) {
-		if (isAlreadyCondensedSingleSummary(ch)) continue;
-		const endSnapIdx = snapCutoffBackward(ch, ch.length - 1);
-		if (endSnapIdx < 0) continue;
-		const validSlice = ch.slice(0, endSnapIdx + 1);
+		if (isAlreadyCondensedSingleSummary(ch.entries)) continue;
+		const endSnapOffset = snapCutoffBackward(ch.entries, ch.entries.length - 1);
+		if (endSnapOffset < 0) continue;
+		const validSlice = ch.entries.slice(0, endSnapOffset + 1);
 		const chars = validSlice.reduce((s, e) => s + entryTextPreview(e).chars, 0);
 		if (validSlice.length < 2 && chars < 2_400) continue;
 		const firstUser = validSlice.find((e) => e.record.role === "user") ?? validSlice[0]!;
@@ -237,38 +304,117 @@ export function planSurgicalCuration(entries: ActiveEntry[], excessTokens = 25_0
 		subtasks.push({
 			startId: validSlice[0]!.id,
 			endId: validSlice[validSlice.length - 1]!.id,
+			startIdx: ch.startIdx,
+			endIdx: ch.startIdx + endSnapOffset,
 			entryCount: validSlice.length,
 			estTokens: estimateTokensFromChars(chars),
 			label,
 		});
 	}
 
-	// 3. Pick a surgical suggestedCallArg sized to ~excessTokens (prefer bulky outputs or ONE subtask)
-	const targetShave = Math.max(4_000, excessTokens);
-	const topTwoOutputsTok = outputs.slice(0, 2).reduce((s, o) => s + o.estTokens, 0);
-	let suggestedCallArg: string;
-	if (outputs.length >= 2 && topTwoOutputsTok >= Math.min(targetShave * 0.6, 8_000)) {
-		suggestedCallArg = `{edits:[{replaces:[${outputs[0]!.id}, ${outputs[0]!.id}], summary:"..."}, {replaces:[${outputs[1]!.id}, ${outputs[1]!.id}], summary:"..."}]}`;
-	} else if (outputs.length === 1 && (subtasks.length === 0 || outputs[0]!.estTokens >= Math.min(targetShave * 0.6, 6_000))) {
-		suggestedCallArg = `{replaces:[${outputs[0]!.id}, ${outputs[0]!.id}], summary:"..."}`;
-	} else if (subtasks.length > 0) {
-		const pick = subtasks.find((s) => s.estTokens >= 3_000) ?? subtasks[0]!;
-		const outOutside = outputs.find((o) => o.id < pick.startId || o.id > pick.endId);
-		if (outOutside && pick.estTokens < targetShave * 0.8) {
-			suggestedCallArg = `{edits:[{replaces:[${pick.startId}, ${pick.endId}], summary:"..."}, {replaces:[${outOutside.id}, ${outOutside.id}], summary:"..."}]}`;
-		} else {
-			suggestedCallArg = `{replaces:[${pick.startId}, ${pick.endId}], summary:"..."}`;
+	// 3. Evaluate Regime 1 (Tail-Surgical) vs Regime 2 (Sawtooth Batch Fold up to Hot Tail)
+	const minUsefulSave = Math.min(Math.max(3_000, Math.round(excessTokens * 0.45)), 12_000);
+
+	interface CandidateBatch {
+		callArg: string;
+		netSaved: number;
+		rebuildSuffix: number;
+		breakEvenTurns: number;
+		preservedPrefix: number;
+	}
+
+	const tailCandidates: CandidateBatch[] = [];
+
+	// 3a. Tail-anchored bulky output batches: starting at output k, sweep all bulky outputs >= k.idx (CADOC Eq. 14)
+	for (const anchor of allBulkyOutputs) {
+		const preservedPrefix = totalToks - suffixToksFrom(anchor.idx);
+		// Must preserve a meaningful cached prefix (or preserved summary at #0 when total context is small)
+		if (preservedPrefix < 6_000 && anchor.idx <= foldStartIdx) continue;
+		const swept = allBulkyOutputs
+			.filter((o) => o.idx >= anchor.idx)
+			.sort((a, b) => a.idx - b.idx)
+			.slice(0, 6);
+		const grossRemoved = swept.reduce((s, o) => s + o.estTokens, 0);
+		const estSummary = swept.length * 120;
+		const netSaved = Math.max(0, grossRemoved - estSummary);
+		const rebuildSuffix = Math.max(0, suffixToksFrom(anchor.idx) - netSaved);
+		const rStar = computeBreakEvenTurns(netSaved, rebuildSuffix);
+		if (
+			netSaved >= minUsefulSave &&
+			rebuildSuffix <= MAX_TAIL_SURGICAL_REBUILD_TOKENS &&
+			rStar <= MAX_TAIL_SURGICAL_BREAKEVEN_TURNS
+		) {
+			const callArg =
+				swept.length === 1
+					? `{replaces:[${swept[0]!.id}, ${swept[0]!.id}], summary:"..."}`
+					: `{edits:[${swept.map((o) => `{replaces:[${o.id}, ${o.id}], summary:"..."}`).join(", ")}]}`;
+			tailCandidates.push({
+				callArg,
+				netSaved,
+				rebuildSuffix,
+				breakEvenTurns: rStar,
+				preservedPrefix,
+			});
 		}
+	}
+
+	// 3b. Tail-anchored completed subtask fold: fold [subtask_k .. cutIdx] when subtask_k sits after a cached prefix
+	for (const sub of subtasks) {
+		if (sub.startIdx <= foldStartIdx && preservedSummaryToks < 1_000) continue;
+		const preservedPrefix = totalToks - suffixToksFrom(sub.startIdx);
+		if (preservedPrefix < 8_000 && sub.startIdx <= foldStartIdx) continue;
+		// Per CADOC Eq. 14, once breaking at sub.startIdx, folding through cutIdx costs 0 extra cache break!
+		const endEntry = curatable[curatable.length - 1]!;
+		const grossRemoved = suffixToksFrom(sub.startIdx) - suffixToksFrom(cutIdx + 1);
+		const estSummary = Math.min(1_800, Math.max(300, Math.round(grossRemoved * 0.08)));
+		const netSaved = Math.max(0, grossRemoved - estSummary);
+		const rebuildSuffix = Math.max(0, suffixToksFrom(cutIdx + 1) + estSummary);
+		const rStar = computeBreakEvenTurns(netSaved, rebuildSuffix);
+		if (
+			netSaved >= minUsefulSave &&
+			rebuildSuffix <= MAX_TAIL_SURGICAL_REBUILD_TOKENS &&
+			rStar <= MAX_TAIL_SURGICAL_BREAKEVEN_TURNS &&
+			preservedPrefix >= 12_000
+		) {
+			tailCandidates.push({
+				callArg: `{replaces:[${sub.startId}, ${endEntry.id}], summary:"..."}`,
+				netSaved,
+				rebuildSuffix,
+				breakEvenTurns: rStar,
+				preservedPrefix,
+			});
+		}
+	}
+
+	tailCandidates.sort((a, b) => a.breakEvenTurns - b.breakEvenTurns || b.netSaved - a.netSaved);
+	const bestTail = tailCandidates[0];
+
+	let regime: CurationRegime = "sawtooth-fold";
+	let suggestedCallArg: string;
+	let estBreakEvenTurns: number | null = null;
+
+	if (bestTail) {
+		regime = "tail-surgical";
+		suggestedCallArg = bestTail.callArg;
+		estBreakEvenTurns = bestTail.breakEvenTurns;
+	} else if (curatable.length > foldStartIdx) {
+		// Regime 2: Sawtooth fold [foldStart..cutIdx] keeping Hot Tail intact (never early-head nibble!)
+		const startEntry = curatable[foldStartIdx]!;
+		const endEntry = curatable[curatable.length - 1]!;
+		const grossRemoved = suffixToksFrom(foldStartIdx) - suffixToksFrom(cutIdx + 1);
+		const estSummary = Math.min(2_200, Math.max(400, Math.round(grossRemoved * 0.06)));
+		const netSaved = Math.max(1, grossRemoved - estSummary);
+		const rebuildSuffix = suffixToksFrom(cutIdx + 1) + estSummary;
+		estBreakEvenTurns = computeBreakEvenTurns(netSaved, rebuildSuffix);
+		suggestedCallArg = `{replaces:[${startEntry.id}, ${endEntry.id}], summary:"..."}`;
 	} else if (outputs.length > 0) {
+		regime = "tail-surgical";
 		suggestedCallArg = `{replaces:[${outputs[0]!.id}, ${outputs[0]!.id}], summary:"..."}`;
-	} else if (curatable.length > 0) {
-		const halfIdx = Math.max(0, snapCutoffBackward(curatable, Math.floor((curatable.length - 1) / 2)));
-		suggestedCallArg = `{replaces:[${curatable[0]!.id}, ${curatable[halfIdx]!.id}], summary:"..."}`;
 	} else {
 		suggestedCallArg = '{replaces:[start, end], summary:"..."}';
 	}
 
-	const parts: string[] = [];
+	const parts: string[] = [`mode: ${regime}${estBreakEvenTurns !== null ? ` (break-even ~${estBreakEvenTurns}t)` : ""}`];
 	if (outputs.length > 0) {
 		parts.push(`outputs: ${outputs.map((o) => `#${o.id}(~${formatCompactTokens(o.estTokens)})`).join(", ")}`);
 	}
@@ -281,10 +427,12 @@ export function planSurgicalCuration(entries: ActiveEntry[], excessTokens = 25_0
 		);
 	}
 	if (protectedFromId !== null) {
-		parts.push(`keep tail >=#${protectedFromId}`);
+		parts.push(`hot tail >=#${protectedFromId}`);
 	}
 
 	return {
+		regime,
+		estBreakEvenTurns,
 		outputs,
 		subtasks,
 		protectedFromId,
@@ -298,15 +446,24 @@ export function buildCompactionLandmarks(entries: ActiveEntry[]): string {
 }
 
 /**
- * Check whether a tool invocation performs context curation (directly, inside codemode,
- * via raw transcript.jsonl file operations, or user questionnaire).
+ * Check whether a tool invocation performs mutating context curation (not a read-only recall).
  */
 export function isCompactingToolCall(toolName: string, input: unknown): boolean {
-	if (toolName === "compact_context" || toolName === "ask_user_question") return true;
+	if (toolName === "ask_user_question") return true;
 	if (!input || typeof input !== "object") return false;
 	const rec = input as Record<string, unknown>;
+	if (toolName === "compact_context") {
+		const hasReplaces = Array.isArray(rec.replaces) && rec.replaces.length === 2;
+		const hasEdits = Array.isArray(rec.edits) && rec.edits.length > 0;
+		return hasReplaces || hasEdits;
+	}
 	if (toolName === "codemode" && typeof rec.code === "string") {
-		return /\bcompact_context\b/.test(rec.code) || rec.code.includes("transcript.jsonl");
+		if (rec.code.includes("transcript.jsonl")) return true;
+		if (!/\bcompact_context\b/.test(rec.code)) return false;
+		// Require mutating replaces/edits (a read-only recall-only script must not bypass an active gate)
+		const hasMutatingField = /\b(replaces|edits)\s*:/.test(rec.code);
+		const isRecallOnly = /\brecall\s*:/.test(rec.code) && !hasMutatingField;
+		return !isRecallOnly;
 	}
 	if ((toolName === "bash" || toolName === "powershell") && typeof rec.command === "string") {
 		return rec.command.includes("transcript.jsonl");
@@ -318,13 +475,16 @@ export function isCompactingToolCall(toolName: string, input: unknown): boolean 
 }
 
 /**
- * Compact model-facing prompt section (~95 tokens). Teaches incremental surgical
- * working-memory maintenance around the 15% soft budget (instead of full-history wipes).
+ * Deterministic, byte-identical prompt section (~105 tokens; TokenPilot cache-prefix stability).
+ * Teaches prefix-cache geometry (tail-surgical vs sawtooth fold), the 4 summary anchors that
+ * prevent 1.5-3x re-fetch loops, lossless recall:[start,end], and 0-turn codemode prepending.
  */
 export function buildTranscriptSection(transcriptPath: string): string {
 	return [
-		"Working-memory budget: keep active context ~11-15% of window (shown in [m] as ctx X/Y-bud). Curate incrementally — do NOT wipe [0..end].",
-		"When [m] flags ! (>=15%), shave the excess in your next codemode call (0 extra turns) by prepending await tools.compact_context(...) to trim stale bulky tool outputs ([id,id]) or fold ONE completed subtask ([start,end]) via replaces or edits:[...], keeping earlier cached prefix and the recent active tail intact. If >=15% goes uncurated for 3 turns (or hits 20% !!), non-curating calls pause until you prune.",
+		"Working-memory budget: target <=15% of window (shown in [m] as ctx X/Y-bud). Prefix edits invalidate cache after the edit point:",
+		"- Tail-surgical: trim recent bulky tool outputs ([id,id]) near the tail (keeps prefix cached). Sawtooth fold: when history accumulates across the prefix, fold completed work up to the hot tail in one batch — never nibble early turns with a long tail below them.",
+		"- Summaries must keep 4 anchors: file paths/symbols, decisions/findings, verified test/exit status, and next step. Raw entries stay archived on disk; recall losslessly anytime via compact_context({recall:[start,end], grep?}).",
+		"- At ! (>=15%), prepend await tools.compact_context(...) in your next codemode call (0 extra turns); after 3 uncurated turns >=15% (or >=20% !!), non-curating calls pause.",
 		`Backing log (JSONL, integer "id" per line): ${transcriptPath}`,
 	].join("\n");
 }
@@ -339,8 +499,8 @@ export interface FormatMeterOptions {
 }
 
 /**
- * Meter line denominated against the 15% soft working budget, showing exact excess
- * and the 3-turn curation countdown ("!" during grace turns, "!!" when gate is active).
+ * Meter line denominated against the 15% soft working budget, showing exact excess,
+ * cache-optimal curation candidate, and the 3-turn countdown ("!" grace, "!!" active gate).
  */
 export function formatMeterWithFill(meta: FreehandMeta, opts?: FormatMeterOptions | string): string {
 	const resolved: FormatMeterOptions =
@@ -385,9 +545,9 @@ export function formatMeterWithFill(meta: FreehandMeta, opts?: FormatMeterOption
 	const suffix = resolved.landmarks ? ` (${resolved.landmarks})` : "";
 	const shaveStr = formatCompactTokens(excessTok);
 	if (gateActive) {
-		return `${line}\n[m] CURATE GATE (shave ~${shaveStr}; do NOT wipe [0..end])${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) first`;
+		return `${line}\n[m] CURATE GATE (target <15%, shave ~${shaveStr})${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) first`;
 	}
-	return `${line}\n[m] OVER 15% (shave ~${shaveStr} -> ~12%; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) in next call (0 extra turns)`;
+	return `${line}\n[m] OVER 15% (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) in next call (0 extra turns)`;
 }
 
 const SingleEditSchema = Type.Object({
@@ -398,7 +558,7 @@ const SingleEditSchema = Type.Object({
 	}),
 	summary: Type.Optional(
 		Type.String({
-			description: "Concise replacement note/summary. Omit to drop the span.",
+			description: "Concise replacement summary retaining paths/symbols, decisions, verified status, next step. Omit to drop.",
 		}),
 	),
 });
@@ -409,13 +569,13 @@ const CompactContextParams = Type.Object({
 			minItems: 2,
 			maxItems: 2,
 			description:
-				"Single surgical [startId, endId] span (pass [id, id] for one bulky toolResult, or one completed subtask span). Omit when passing edits:[...].",
+				"Inclusive [startId, endId] span to condense or drop (pass [id, id] for one bulky toolResult, or [start, hotTailCutoff] for a sawtooth fold). Omit when using edits or recall.",
 		}),
 	),
 	summary: Type.Optional(
 		Type.String({
 			description:
-				"Concise replacement summary for replaces (decisions, files, verified result). Omit to drop.",
+				"Actionable handoff summary (paths/symbols, findings/decisions, verified test/exit status, next step). Omit to drop.",
 		}),
 	),
 	edits: Type.Optional(
@@ -423,7 +583,27 @@ const CompactContextParams = Type.Object({
 			minItems: 1,
 			maxItems: 12,
 			description:
-				"Batch multiple non-overlapping surgical trims in one call (e.g. trim 2 bulky toolResults [id,id] + fold 1 completed subtask [start,end]).",
+				"Batch multiple non-overlapping trims in one call (commits at one shared cache frontier).",
+		}),
+	),
+	recall: Type.Optional(
+		Type.Array(Type.Integer({ minimum: 0 }), {
+			minItems: 2,
+			maxItems: 2,
+			description:
+				"Read-only lossless recall: retrieve original raw archived entries [startId, endId] from transcript.jsonl without mutating context.",
+		}),
+	),
+	grep: Type.Optional(
+		Type.String({
+			description: "Optional regex/substring filter when using recall:[startId, endId] (returns matching lines ±1 context line).",
+		}),
+	),
+	maxChars: Type.Optional(
+		Type.Integer({
+			minimum: 500,
+			maximum: 32_000,
+			description: "Max characters returned by recall (default 8000, max 32000).",
 		}),
 	),
 });
@@ -468,13 +648,13 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 		return manager;
 	}
 
-	// ---- Native Surgical Curation Tool (single or batch; works inside codemode) --------- //
+	// ---- Native Curation + Lossless Recall Tool (works directly & inside codemode) ------ //
 
 	pi.registerTool({
 		name: "compact_context",
-		label: "Compact Context",
+		label: "Compact or Recall Context",
 		description:
-			"Surgically trim stale bulky tool outputs ([id,id]) or condense completed subtask spans ([start,end]) — single replaces or batch edits:[...]. Auto-snaps toolCall/toolResult pairs; applies next turn.",
+			"Cache-aware working-memory curation and lossless recall: trim tail bulky outputs ([id,id]), fold completed prefix spans ([start,end]) or batch edits:[...], or pass recall:[start,end] (+ optional grep) to inspect archived raw entries from disk.",
 		parameters: CompactContextParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const m = ensureManager(ctx);
@@ -487,8 +667,22 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 			if (Array.isArray(params.replaces) && params.replaces.length === 2) {
 				inputs.push({ start: params.replaces[0]!, end: params.replaces[1]!, summary: params.summary });
 			}
+
+			// Pure read-only lossless recall mode
+			if (inputs.length === 0 && Array.isArray(params.recall) && params.recall.length === 2) {
+				const recalled = m.recallEntries(params.recall[0]!, params.recall[1]!, {
+					grep: params.grep,
+					maxChars: params.maxChars,
+				});
+				return {
+					content: [{ type: "text", text: recalled.text }],
+					details: recalled,
+				};
+			}
+
 			if (inputs.length === 0) {
-				const msg = "Pass either replaces: [start, end] or edits: [{ replaces: [start, end], summary }, ...]";
+				const msg =
+					"Pass replaces:[start,end], edits:[{replaces:[start,end], summary}], or recall:[start,end]";
 				return {
 					content: [{ type: "text", text: `compact_context rejected: ${msg}` }],
 					details: { error: msg },
@@ -513,13 +707,16 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 					staged.charsBefore > 0
 						? ` (${Math.round(((staged.charsAfter - staged.charsBefore) / staged.charsBefore) * 100)}% chars, ~${formatCompactTokens(estimateTokensFromChars(Math.max(0, staged.charsBefore - staged.charsAfter)))} tok saved)`
 						: "";
+				let responseText = `Staged compaction ${rangeDesc}: ${staged.entriesBefore}->${staged.entriesAfter} entries${deltaPct}; applies next turn.`;
+				if (Array.isArray(params.recall) && params.recall.length === 2) {
+					const recalled = m.recallEntries(params.recall[0]!, params.recall[1]!, {
+						grep: params.grep,
+						maxChars: params.maxChars,
+					});
+					responseText += `\n\n${recalled.text}`;
+				}
 				return {
-					content: [
-						{
-							type: "text",
-							text: `Staged compaction ${rangeDesc}: ${staged.entriesBefore}->${staged.entriesAfter} entries${deltaPct}; applies next turn.`,
-						},
-					],
+					content: [{ type: "text", text: responseText }],
 					details: staged,
 				};
 			} catch (err) {
@@ -533,10 +730,9 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	// ---- Post-15% Surgical Curation Gate (3-turn grace past 15%, or >=20% ceiling) ------ //
+	// ---- Post-15% Curation Gate (3-turn grace past 15%, or >=20% ceiling) --------------- //
 
 	pi.on("tool_call", (event, ctx) => {
-		// Never block sub-calls dispatched from inside an already-admitted codemode script.
 		if ((event as { parentToolCallId?: string }).parentToolCallId) return;
 
 		const m = ensureManager(ctx);
@@ -597,7 +793,7 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 				: `Call compact_context(${plan.suggestedCallArg}) before or alongside your next tool call.`;
 		return {
 			block: true,
-			reason: `[m] Incremental curation required: ${why}. Shave ~${formatCompactTokens(excessTok)} tokens by trimming stale bulky outputs ([id,id]) or folding ONE completed subtask — keep recent active tail and do NOT wipe [0..end]. ${action}${plan.landmarks ? ` Candidates — ${plan.landmarks}` : ""}`,
+			reason: `[m] Context curation required: ${why}. Cache-optimal plan (${plan.regime}): ${action}${plan.landmarks ? ` Landmarks — ${plan.landmarks}` : ""}`,
 		};
 	});
 
@@ -633,7 +829,7 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 		manager.saveState();
 	});
 
-	// ---- Prompt: append one section; no prompt replacement ------------------------------ //
+	// ---- Prompt: append one byte-stable section; no prompt replacement ------------------ //
 
 	pi.on("before_agent_start", (event, ctx) => {
 		const m = ensureManager(ctx);
@@ -766,7 +962,7 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 					writeFileSync(m.transcriptPath, edited, "utf8");
 					const res = m.detectAndApplyEdits(ctx.model);
 					if (res.applied) {
-						pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, res.applied);
+						pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheckApplied(res.applied));
 						recordSuccessfulCuration(m.meta.turn);
 						m.saveState();
 						ctx.ui.notify(`Applied edit (${res.applied.itemsBefore} → ${res.applied.itemsAfter} items).`, "info");
@@ -799,4 +995,8 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 			}
 		},
 	});
+}
+
+function editCheckApplied(applied: TranscriptEditEvent): TranscriptEditEvent {
+	return applied;
 }

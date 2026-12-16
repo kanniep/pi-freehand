@@ -1,31 +1,28 @@
 # pi-freehand-memory
 
-Incremental FreeHand + CLM + CTXAgent working-memory curation for standard Pi — no mode switch.
+Cache-optimal self-managed working memory for standard Pi — no mode switch, no tool gating.
 
-Fork of [xiyanzhou/pi-freehand](https://github.com/xiyanzhou/pi-freehand) (MIT), informed by:
-- [Microsoft FreeHand](https://arxiv.org/abs/2612.02442) (append-only editable `transcript.jsonl`, per-turn `[m]` meter, revert-to-last-good)
-- [Context Language Models / CLM](https://arxiv.org/abs/2609.37725) (budget-denominated readout, inline entry IDs, shrink gate)
-- [CTXAgent](https://arxiv.org/abs/2610.34425) (turn-safe `compact_context` tool with auto-snapped `toolCall`/`toolResult` boundaries)
+Fork of [xiyanzhou/pi-freehand](https://github.com/xiyanzhou/pi-freehand) (MIT), synthesizing findings from:
+- **FreeHand** (Microsoft, [arXiv:2612.02442](https://arxiv.org/abs/2612.02442)): append-only editable `transcript.jsonl` + `[m]` meter, combining tail-surgical output pruning with sawtooth milestone folds.
+- **Context Language Models / CLM** (Meta / MIT / UW, [arXiv:2609.37725](https://arxiv.org/abs/2609.37725)): visible `#first..last` entry IDs, budget-denominated meter, shrink gate, and prefix-cache suffix awareness.
+- **Context Has a Price** (Yang et al., [arXiv:2611.22238](https://arxiv.org/abs/2611.22238)): prefix-cache break-even law $R^* = \frac{(1-c) S_{\text{after}}}{c \cdot B_{\text{net}}}$ and 4 actionable summary anchors to prevent 1.5–3× file re-fetch loops.
+- **CADOC** ([arXiv:2609.37012](https://arxiv.org/abs/2609.37012)) & **ACM** (CMU / Meta, [arXiv:2607.23809](https://arxiv.org/abs/2607.23809)): batch pending replacements up to a protected `~24k`-token Hot Tail ($T_{\text{hot}}$), plus lossless on-demand `recall:[start,end]` of archived raw entries from disk.
+- **AgentFold** (ICLR 2026, [arXiv:2510.24699](https://arxiv.org/abs/2510.24699)) & **TokenPilot** ([arXiv:2606.17016](https://arxiv.org/abs/2606.17016)): multi-scale consolidation once stacked leading summaries exceed `18k` tokens, and byte-identical prompt prefixes.
 
-## How incremental curation works (~11–15% working band)
+## Architecture
 
-1. **`compact_context` tool (single or batch surgical edits):**
-   - Single: `compact_context({ replaces: [44, 44], summary: "..." })` or `{ replaces: [120, 165], summary: "..." }`
-   - Batch: `compact_context({ edits: [{ replaces: [44, 44], summary: "..." }, { replaces: [120, 165], summary: "..." }] })`
-   - Callable inside `codemode` via `await tools.compact_context(...)` prepended at the top of the next script for **0 extra turns**.
-   - Auto-snaps `[start, end]` across `toolCall`/`toolResult` boundaries and enforces CLM's shrink guard.
-2. **Surgical targets (no `[0..end]` full-history wipes):**
-   - Protects the recent ~25–30k-token active working tail and skips already-condensed prefix summaries so cached prefixes stay hot.
-   - Surfaces stale bulky `toolResult`s (`outputs: #44(~10k)`) and individual completed subtask spans (`subtasks: [#120..#165 ~28k "..."]`) sized to shave just the excess back toward ~12%.
-3. **3-turn grace past `15%` + `20%` ceiling:**
-   - At `>=15%`, `[m]` shows a 3-turn countdown (`curate in 2t` → `1t`). If `>=15%` goes uncurated for 3 consecutive turns (or reaches `20%`), non-curating top-level `tool_call`s pause until a surgical prune runs (with sub-call pass-through, post-edit grace, and a 2-turn anti-deadlock escape hatch).
-
-All normal Pi tools, `AGENTS.md`, and built-in threshold compaction keep working. `/transcript status|edit|revert|reset` manages the log manually.
+1. **Two-regime cache-optimal planner (`planSurgicalCuration`)**:
+   - **Regime 1 (`tail-surgical`)**: When bulky stale `toolResult`s or a recent dead-end subtask sit near the tail ($S_{\text{after}} \le 38\text{k}$, break-even $R^* \le 15$ turns), trims from that tail anchor (sweeping any later bulky outputs in one batch) while keeping the entire earlier prefix 100% cached.
+   - **Regime 2 (`sawtooth-fold`)**: When bloat spans the prefix so reaching back would invalidate $>38\text{k}$ of suffix anyway (avoiding the early-head nibble cache-bust trap), folds `[foldStart..hotTailCutoff]` in one batch ($R^* \approx 2$ turns), keeping leading summaries ($<18\text{k}$ tok) cached and the `~24k`-token Hot Tail verbatim.
+2. **Lossless archive & recall (`compact_context({ recall: [start, end], grep? })`)**:
+   - Because `transcript.jsonl` is append-only, every compacted summary carries `[raw #start..#end archived — recall via compact_context({recall:[start,end]})]`, letting the agent inspect exact raw lines/stack traces anytime without re-running commands.
+3. **15% soft budget + 3-turn grace (`20%` ceiling)**:
+   - `[m]` denominates against the 15% working budget (`ctx 160k/150k-bud (16% of 1M; curate in 2t)!`) and suggests a 0-extra-turn `codemode` prepend call. After 3 uncurated turns $\ge 15\%$ (or $\ge 20\%$), `tool_call` pauses non-curating calls until context is curated.
 
 ## Dev
 
 ```bash
-npm install && npm run check   # typecheck + 20 tests
+npm install && npm run check   # typecheck + tests
 ```
 
 ## License

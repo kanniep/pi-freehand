@@ -107,6 +107,18 @@ export interface StageCompactionBatchResult {
 	charsAfter: number;
 }
 
+export interface RecallEntriesOptions {
+	grep?: string;
+	maxChars?: number;
+}
+
+export interface RecallEntriesResult {
+	range: [number, number];
+	matchedIds: number[];
+	truncated: boolean;
+	text: string;
+}
+
 interface PersistedState {
 	meta: FreehandMeta;
 	sidecars: Record<number, StoredSidecar>;
@@ -942,12 +954,22 @@ export class TranscriptManager {
 		const patchObjects: Array<Record<string, unknown>> = [];
 		const candidatePatches: TranscriptLogRecord[] = [];
 		for (const item of [...sortedAsc].reverse()) {
+			const sStart = item.span.snappedStart;
+			const sEnd = item.span.snappedEnd;
 			const patchObj: Record<string, unknown> = {
-				replaces: [item.span.snappedStart, item.span.snappedEnd],
+				replaces: [sStart, sEnd],
 			};
 			if (item.hasSummary) {
 				if (!item.inPlaceToolTrim) patchObj.role = "user";
-				patchObj.content = item.trimmed;
+				const rawText = item.trimmed!;
+				const alreadyAnchored =
+					rawText.includes("recall:") || rawText.includes(`#${sStart}`);
+				const archiveTag = alreadyAnchored
+					? ""
+					: sStart === sEnd
+						? `\n[raw #${sStart} archived — recall via compact_context({recall:[${sStart},${sEnd}]})]`
+						: `\n[raw #${sStart}..#${sEnd} archived — recall via compact_context({recall:[${sStart},${sEnd}]})]`;
+				patchObj.content = `${rawText}${archiveTag}`;
 			}
 			patchObjects.push(patchObj);
 			candidatePatches.push(parseRawObject(patchObj, nextId++));
@@ -976,6 +998,102 @@ export class TranscriptManager {
 			entriesAfter: afterActive.length,
 			charsBefore: totalBefore,
 			charsAfter: totalAfter,
+		};
+	}
+
+	/**
+	 * Losslessly recall original raw message records from the append-only transcript.jsonl
+	 * log by entry ID span [startId, endId], even after arbitrary rounds of compaction.
+	 * Optional `grep` filters matching lines (±1 context line); `maxChars` bounds output.
+	 */
+	public recallEntries(
+		startId: number,
+		endId: number,
+		opts?: RecallEntriesOptions,
+	): RecallEntriesResult {
+		const lo = Math.min(startId, endId);
+		const hi = Math.max(startId, endId);
+		const maxChars = Math.min(32_000, Math.max(500, Math.round(opts?.maxChars ?? 8_000)));
+		const currentRecords = existsSync(this.transcriptPath)
+			? this.parseBuffer(readFileSync(this.transcriptPath))
+			: [...this.records];
+
+		let matcher: ((line: string) => boolean) | null = null;
+		const pattern = opts?.grep?.trim();
+		if (pattern) {
+			try {
+				const re = new RegExp(pattern, "i");
+				matcher = (line: string) => re.test(line);
+			} catch {
+				const needle = pattern.toLowerCase();
+				matcher = (line: string) => line.toLowerCase().includes(needle);
+			}
+		}
+
+		const matchedIds: number[] = [];
+		const blocks: string[] = [];
+		for (const rec of currentRecords) {
+			if (rec.kind !== "message" || rec.id < lo || rec.id > hi) continue;
+			const rawContent =
+				typeof rec.content === "string"
+					? rec.content
+					: Array.isArray(rec.content)
+						? rec.content
+								.map((b) => {
+									if (typeof b === "string") return b;
+									if (isObj(b)) {
+										if (typeof b.text === "string") return b.text;
+										if (b.type === "toolCall") {
+											return `[toolCall ${String(b.name ?? "")}(${JSON.stringify(b.arguments ?? b.input ?? {}).slice(0, 400)})]`;
+										}
+									}
+									return JSON.stringify(b);
+								})
+								.join("\n")
+						: JSON.stringify(rec.content ?? "");
+
+			if (lo !== hi && rec.role === "user" && rawContent.trimStart().startsWith("[m] t")) {
+				continue;
+			}
+
+			let body = rawContent;
+			if (matcher) {
+				const lines = rawContent.split(/\r?\n/);
+				const keep = new Set<number>();
+				for (let i = 0; i < lines.length; i++) {
+					if (matcher(lines[i]!)) {
+						if (i > 0) keep.add(i - 1);
+						keep.add(i);
+						if (i + 1 < lines.length) keep.add(i + 1);
+					}
+				}
+				if (keep.size === 0) continue;
+				const sortedIdx = Array.from(keep).sort((a, b) => a - b);
+				body = sortedIdx.map((idx) => `L${idx + 1}: ${lines[idx]}`).join("\n");
+			}
+
+			matchedIds.push(rec.id);
+			const roleTag = rec.toolName ? `${rec.role}:${rec.toolName}` : rec.role;
+			blocks.push(`=== #${rec.id} [${roleTag}] ===\n${body}`);
+		}
+
+		if (blocks.length === 0) {
+			const note = pattern
+				? `No raw entries in #${lo}..#${hi} matched grep "${pattern}".`
+				: `No raw message entries found in #${lo}..#${hi}.`;
+			return { range: [lo, hi], matchedIds: [], truncated: false, text: note };
+		}
+
+		const joined = blocks.join("\n\n");
+		if (joined.length <= maxChars) {
+			return { range: [lo, hi], matchedIds, truncated: false, text: joined };
+		}
+		const sliced = joined.slice(0, maxChars);
+		return {
+			range: [lo, hi],
+			matchedIds,
+			truncated: true,
+			text: `${sliced}\n... [truncated at ${maxChars} of ${joined.length} chars across ${matchedIds.length} entries; narrow recall:[start,end] or pass grep:"..."]`,
 		};
 	}
 

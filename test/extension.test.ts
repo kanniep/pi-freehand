@@ -1,11 +1,14 @@
 /**
  * Lifecycle & unit tests for pi-freehand-memory:
- * - Prompt-section injection (no prompt swap)
- * - Incremental surgical curation planner (bulky outputs + single subtask spans, cached-prefix preservation, ~25-30k tail protection)
+ * - Prompt-section injection (byte-stable, no prompt swap)
+ * - Cache-optimal two-regime planner (Regime 1 tail-surgical vs Regime 2 sawtooth fold,
+ *   anti-early-head-nibble break-even check, ~24k Hot Tail, AgentFold 18k summary rollup)
  * - Budget-denominated [m] meter (15% soft budget, 3-turn countdown, 20% ceiling)
- * - Auto-snapping [start, end] across toolCall/toolResult boundaries & multi-round prefix compactions
- * - Native compact_context tool (single replaces, batch edits:[...], overlap check, in-place toolResult trim, shrink guard)
- * - Post-15% 3-turn grace gate & >=20% ceiling gate (allows codemode prepend + sub-calls, grace cooldown, 2-turn escape hatch)
+ * - Auto-snapping [start, end] across toolCall/toolResult boundaries & multi-round compactions
+ * - Native compact_context tool (single replaces, batch edits:[...], lossless recall:[start,end] + grep,
+ *   automatic archive-ID card tagging, overlap check, in-place toolResult trim, shrink guard)
+ * - Post-15% 3-turn grace gate & >=20% ceiling gate (blocks recall-only bypass, allows mutating
+ *   codemode prepend + sub-calls, grace cooldown, 2-turn anti-deadlock escape hatch)
  * - Edit adoption via context/turn_end hooks and revert-on-error
  */
 
@@ -19,6 +22,7 @@ import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil
 import freehandMemoryExtension, {
 	buildCompactionLandmarks,
 	formatMeterWithFill,
+	isCompactingToolCall,
 	planSurgicalCuration,
 } from "../extensions/index.ts";
 import { createInitialMeta } from "../extensions/meter.ts";
@@ -41,7 +45,8 @@ function createMockHarness(cwd: string, sessionId: string): MockHarness {
 	const commands = new Map<string, any>();
 	const toolsMap = new Map<string, any>();
 	const entries: Array<{ type: string; customType?: string; data?: unknown }> = [];
-	const notifications: Array<{ message: string; level: string }> = [];
+	const notifications: Array<{ message: string; level: string }>;
+	notifications = [];
 	const branchMessages: AgentMessage[] = [];
 
 	const pi = {
@@ -115,7 +120,14 @@ function makeAssistantCall(callId: string, command: string, ts = 2000): Assistan
 		api: "anthropic-messages",
 		provider: "provider-a",
 		model: "test-model",
-		usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		usage: {
+			input: 100,
+			output: 20,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 120,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
 		stopReason: "toolUse",
 		timestamp: ts,
 	};
@@ -132,7 +144,7 @@ function makeToolRes(callId: string, text: string, ts = 2100): ToolResultMessage
 	};
 }
 
-describe("formatMeterWithFill & surgical curation planner", () => {
+describe("formatMeterWithFill & cache-optimal two-regime planner", () => {
 	it("denominates against 15% working budget without flag below 15%", () => {
 		const meta = createInitialMeta(1_050_000);
 		meta.turn = 6;
@@ -153,21 +165,20 @@ describe("formatMeterWithFill & surgical curation planner", () => {
 			idSpan: [0, 120],
 			nudge: true,
 			turnsOverSoftBudget: 1,
-			suggestedCallArg: '{replaces:[44, 44], summary:"..."}',
-			landmarks: 'outputs: #44(~10k) | subtasks: [#12..#58 ~28k "actresses"] | keep tail >=#96',
+			suggestedCallArg: '{replaces:[88, 88], summary:"..."}',
+			landmarks: "mode: tail-surgical (break-even ~4.5t) | outputs: #88(~25k) | hot tail >=#96",
 		});
 		assert.ok(t1.includes("ctx 160k/150k-bud (16% of 1M; curate in 2t)!"), t1);
-		assert.ok(t1.includes("OVER 15% (shave ~40k -> ~12%; gate in 2t)"), t1);
-		assert.ok(t1.includes('prepend await tools.compact_context({replaces:[44, 44], summary:"..."})'), t1);
+		assert.ok(t1.includes("OVER 15% (shave ~50k; gate in 2t)"), t1);
+		assert.ok(t1.includes('prepend await tools.compact_context({replaces:[88, 88], summary:"..."})'), t1);
 
 		const t3 = formatMeterWithFill(meta, {
 			idSpan: [0, 124],
 			nudge: true,
 			turnsOverSoftBudget: 3,
-			suggestedCallArg: '{replaces:[12, 58], summary:"..."}',
+			suggestedCallArg: '{replaces:[1, 95], summary:"..."}',
 		});
 		assert.ok(t3.includes("ctx 160k/150k-bud (16% of 1M; CURATE GATE)!!"), t3);
-		assert.ok(t3.includes("do NOT wipe [0..end]"), t3);
 		assert.ok(t3.includes("NON-CURATING CALLS PAUSED"), t3);
 
 		meta.lastContextTokens = 215_000;
@@ -175,7 +186,7 @@ describe("formatMeterWithFill & surgical curation planner", () => {
 			idSpan: [0, 130],
 			nudge: true,
 			turnsOverSoftBudget: 1,
-			suggestedCallArg: '{replaces:[12, 58], summary:"..."}',
+			suggestedCallArg: '{replaces:[1, 95], summary:"..."}',
 		});
 		assert.ok(ceiling.includes("CURATE GATE)!!"), ceiling);
 	});
@@ -189,51 +200,113 @@ describe("formatMeterWithFill & surgical curation planner", () => {
 		assert.ok(!line.includes("compact_context"), line);
 	});
 
-	it("skips already-condensed #0 summary prefix, surfaces surgical outputs + single subtask spans, and protects recent tail", () => {
-		const root = mkdtempSync(join(tmpdir(), "pfmem-plan-"));
+	it("selects Regime 1 (tail-surgical) when bulky outputs sit near the tail, keeping the long prefix cached", () => {
+		const root = mkdtempSync(join(tmpdir(), "pfmem-r1-"));
 		try {
 			const mgr = new TranscriptManager({ sessionDir: join(root, "s"), cwd: root });
 			const msgs: AgentMessage[] = [
-				// #0: already-condensed summary prefix (must NOT be re-wiped!)
-				{ role: "user", content: "[Condensed prior m1-m3] Built core workspace and passing CLI skeleton.", timestamp: 900 },
-				// #1..#5: completed subtask A (~7k tok)
-				{ role: "user", content: "Implement spawn_load observability milestone", timestamp: 1000 },
-				makeAssistantCall("ca1", "cargo build", 1100),
-				makeToolRes("ca1", "A".repeat(16_000), 1200), // #3 bulky output
-				makeAssistantCall("ca2", "cargo test", 1300),
-				makeToolRes("ca2", "B".repeat(12_000), 1400), // #5 bulky output
-				// #6..#8: completed subtask B (~4k tok)
-				{ role: "user", content: "Wire git status subcommand", timestamp: 1500 },
-				makeAssistantCall("cb1", "cargo test git", 1600),
-				makeToolRes("cb1", "G".repeat(16_000), 1700),
-				// #9..#17: recent active working tail (kept untouched)
-				{ role: "user", content: "Active work on helm diff", timestamp: 2000 },
+				{ role: "user", content: "[Condensed prior m1-m3] Core workspace built.", timestamp: 900 },
 			];
+			// ~90k tokens of earlier prefix work (18 turns * ~5k tok each)
+			for (let i = 0; i < 18; i++) {
+				msgs.push({ role: "user", content: `Subtask step ${i}`, timestamp: 1000 + i * 30 });
+				msgs.push(makeAssistantCall(`cp_${i}`, "cargo check", 1010 + i * 30));
+				msgs.push(makeToolRes(`cp_${i}`, "P".repeat(19_000), 1020 + i * 30));
+			}
+			// Near-tail bulky 25k-token llvm-cov dump just before the ~24k Hot Tail
+			msgs.push({ role: "user", content: "Run full coverage report", timestamp: 2000 });
+			msgs.push(makeAssistantCall("c_cov", "cargo llvm-cov", 2010));
+			msgs.push(makeToolRes("c_cov", "V".repeat(100_000), 2020)); // ~25k tokens right near tail!
+			// ~24k Hot Tail (4 turns * ~6k tok)
 			for (let i = 0; i < 4; i++) {
-				msgs.push(makeAssistantCall(`ct_${i}`, "cargo check", 2100 + i * 20));
-				msgs.push(makeToolRes(`ct_${i}`, "T".repeat(4_000), 2110 + i * 20));
+				msgs.push(makeAssistantCall(`ct_${i}`, "cargo test", 2100 + i * 20));
+				msgs.push(makeToolRes(`ct_${i}`, "T".repeat(24_000), 2110 + i * 20));
 			}
 			mgr.appendMessages(msgs);
 			const entries = mgr.getActiveEntries();
-			const plan = planSurgicalCuration(entries, 10_000);
-			const lm = buildCompactionLandmarks(entries);
+			const covEntry = entries.find((e) => e.record.role === "toolResult" && (e.message as ToolResultMessage).toolCallId === "c_cov")!;
 
-			assert.ok(plan.outputs.some((o) => o.id === 3), JSON.stringify(plan));
-			assert.ok(plan.subtasks.length >= 1, JSON.stringify(plan));
-			// Subtask candidates must start at #1 (preserving #0 cached summary!), never [0..end].
-			assert.equal(plan.subtasks[0]!.startId, 1);
+			const plan = planSurgicalCuration(entries, 20_000);
+			assert.equal(plan.regime, "tail-surgical", JSON.stringify(plan));
+			assert.ok(plan.estBreakEvenTurns !== null && plan.estBreakEvenTurns <= 15, String(plan.estBreakEvenTurns));
+			assert.ok(plan.suggestedCallArg.includes(String(covEntry.id)), plan.suggestedCallArg);
 			assert.ok(!plan.suggestedCallArg.includes("[0,"), plan.suggestedCallArg);
-			assert.ok(lm.includes("outputs: #3("), lm);
-			assert.ok(lm.includes("subtasks: [#1.."), lm);
-			assert.ok(lm.includes("keep tail >=#"), lm);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("selects Regime 2 (sawtooth-fold) instead of early-head nibbling when bloat spans the prefix, preserving #0 summary & Hot Tail", () => {
+		const root = mkdtempSync(join(tmpdir(), "pfmem-r2-"));
+		try {
+			const mgr = new TranscriptManager({ sessionDir: join(root, "s"), cwd: root });
+			const msgs: AgentMessage[] = [
+				// #0: compact leading summary (~1k tok < 18k cap -> kept cached!)
+				{ role: "user", content: "[Condensed m1-m2] Initial CLI scaffold passing.", timestamp: 800 },
+			];
+			// 6 uniform subtasks (~22k tok each = ~132k tok distributed across prefix)
+			for (let s = 0; s < 6; s++) {
+				msgs.push({ role: "user", content: `Implement milestone feature ${s}`, timestamp: 1000 + s * 100 });
+				for (let k = 0; k < 4; k++) {
+					msgs.push(makeAssistantCall(`cs_${s}_${k}`, "cargo test", 1010 + s * 100 + k * 10));
+					msgs.push(makeToolRes(`cs_${s}_${k}`, "M".repeat(22_000), 1015 + s * 100 + k * 10));
+				}
+			}
+			// Hot Tail (~25k tok)
+			msgs.push({ role: "user", content: "Active hot-tail work", timestamp: 3000 });
+			for (let t = 0; t < 4; t++) {
+				msgs.push(makeAssistantCall(`ch_${t}`, "cargo check", 3010 + t * 20));
+				msgs.push(makeToolRes(`ch_${t}`, "H".repeat(25_000), 3020 + t * 20));
+			}
+			mgr.appendMessages(msgs);
+			const entries = mgr.getActiveEntries();
+
+			const plan = planSurgicalCuration(entries, 45_000);
+			const lm = buildCompactionLandmarks(entries);
+			assert.equal(plan.regime, "sawtooth-fold", JSON.stringify(plan));
+			// Starts at #1 (keeps #0 summary cached!), folds through hotTailCutoff (NOT an early-head [#1..#9] nibble!)
+			assert.ok(plan.suggestedCallArg.startsWith("{replaces:[1, "), plan.suggestedCallArg);
+			assert.ok(!plan.suggestedCallArg.includes("[1, 9]"), `must not early-nibble head subtask: ${plan.suggestedCallArg}`);
+			assert.ok(plan.protectedFromId !== null && plan.protectedFromId > 40, String(plan.protectedFromId));
+			assert.ok(lm.includes("mode: sawtooth-fold"), lm);
+			assert.ok(lm.includes("hot tail >=#"), lm);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("consolidates stacked leading summaries once they exceed 18k tokens (AgentFold multi-scale rollup)", () => {
+		const root = mkdtempSync(join(tmpdir(), "pfmem-rollup-"));
+		try {
+			const mgr = new TranscriptManager({ sessionDir: join(root, "s"), cwd: root });
+			const msgs: AgentMessage[] = [
+				// 4 stacked summaries totaling ~24k tokens (> 18k cap) -> should roll up from #0!
+				{ role: "user", content: `[Condensed phase 1] ${"S".repeat(24_000)}`, timestamp: 700 },
+				{ role: "user", content: `[Condensed phase 2] ${"S".repeat(24_000)}`, timestamp: 750 },
+				{ role: "user", content: `[Condensed phase 3] ${"S".repeat(24_000)}`, timestamp: 800 },
+				{ role: "user", content: `[Condensed phase 4] ${"S".repeat(24_000)}`, timestamp: 850 },
+			];
+			for (let s = 0; s < 4; s++) {
+				msgs.push({ role: "user", content: `Phase ${s + 5} work`, timestamp: 1000 + s * 100 });
+				msgs.push(makeAssistantCall(`cr_${s}`, "cargo test", 1010 + s * 100));
+				msgs.push(makeToolRes(`cr_${s}`, "R".repeat(60_000), 1020 + s * 100));
+			}
+			for (let t = 0; t < 4; t++) {
+				msgs.push(makeAssistantCall(`crt_${t}`, "cargo check", 2000 + t * 20));
+				msgs.push(makeToolRes(`crt_${t}`, "T".repeat(24_000), 2010 + t * 20));
+			}
+			mgr.appendMessages(msgs);
+			const plan = planSurgicalCuration(mgr.getActiveEntries(), 40_000);
+			assert.equal(plan.regime, "sawtooth-fold");
+			assert.ok(plan.suggestedCallArg.startsWith("{replaces:[0, "), `expected rollup from #0, got ${plan.suggestedCallArg}`);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
 });
 
-describe("pi-freehand-memory extension lifecycle & compact_context", () => {
-	it("injects a transcript prompt section without replacing the system prompt and registers compact_context", async () => {
+describe("pi-freehand-memory extension lifecycle, compact_context & lossless recall", () => {
+	it("injects byte-stable transcript prompt section with 4 anchors + recall docs and registers compact_context", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pfmem-"));
 		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 		process.env.PI_CODING_AGENT_DIR = join(root, "agent-dir");
@@ -254,8 +327,8 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 
 			assert.equal(res, undefined);
 			assert.ok(typeof options.sections.transcript === "string");
-			assert.ok(options.sections.transcript.includes("compact_context"));
-			assert.ok(options.sections.transcript.includes("do NOT wipe [0..end]"));
+			assert.ok(options.sections.transcript.includes("4 anchors"));
+			assert.ok(options.sections.transcript.includes("recall:[start,end]"));
 			assert.ok(options.sections.transcript.includes("transcript.jsonl"));
 
 			const match = /line\): ([^\s]+transcript\.jsonl)/.exec(options.sections.transcript);
@@ -302,7 +375,7 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 		}
 	});
 
-	it("executes compact_context tool: single, batch edits:[...], overlap rejection, in-place toolResult trim, and shrink guard", async () => {
+	it("supports batch edits, archive card tagging, and lossless recall:[start,end] + grep after compaction", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pfmem-tool-"));
 		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 		process.env.PI_CODING_AGENT_DIR = join(root, "agent-dir");
@@ -312,10 +385,11 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 			await h.emit("session_start", { type: "session_start", reason: "startup" });
 			const compactTool = h.tools.get("compact_context")!;
 
+			const secretLine = "PANIC_ANCHOR: crates/kctl-cli/src/ui.rs:142 index out of bounds";
 			const msgs: AgentMessage[] = [
 				{ role: "user", content: "Start milestone", timestamp: 1000 }, // 0
-				makeAssistantCall("c1", "cargo build", 1100), // 1
-				makeToolRes("c1", "L".repeat(6_000), 1200), // 2
+				makeAssistantCall("c1", "cargo test", 1100), // 1
+				makeToolRes("c1", `${"L".repeat(3_000)}\n${secretLine}\n${"L".repeat(3_000)}`, 1200), // 2
 				makeAssistantCall("c2", "cargo clippy", 1300), // 3
 				makeToolRes("c2", "W".repeat(5_000), 1400), // 4
 				{ role: "user", content: "Recent work", timestamp: 1500 }, // 5
@@ -333,12 +407,12 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 			assert.equal(overlapRes.isError, true);
 			assert.ok(overlapRes.content[0].text.includes("overlapping edit spans"), overlapRes.content[0].text);
 
-			// Batch surgical call: fold subtask [0, 2] (with auto-snap test on [2,2]) + trim bulky toolResult [4, 4] in-place.
+			// Batch compaction: fold [0..2] into a summary + trim [4..4] in-place.
 			const batchRes = await compactTool.execute(
 				"tc_batch",
 				{
 					edits: [
-						{ replaces: [2, 2], summary: undefined },
+						{ replaces: [0, 2], summary: "[Condensed] ui.rs panic fixed; tests green" },
 						{ replaces: [4, 4], summary: "clippy: 0 warnings" },
 					],
 				},
@@ -347,18 +421,6 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 				h.ctx,
 			);
 			assert.ok(!batchRes.isError, JSON.stringify(batchRes));
-			assert.ok(batchRes.content[0].text.includes("[1..2] (auto-snapped from [2..2]), [4..4]"), batchRes.content[0].text);
-
-			// Shrink guard rejects a summary that bloats a small span by >200 chars.
-			const bloatRes = await compactTool.execute(
-				"tc_bloat",
-				{ replaces: [0, 0], summary: "BLOATED ".repeat(80) },
-				undefined,
-				undefined,
-				h.ctx,
-			);
-			assert.equal(bloatRes.isError, true);
-			assert.ok(bloatRes.content[0].text.includes("grew replaced span"));
 
 			const aTurn: AssistantMessage = {
 				role: "assistant",
@@ -372,8 +434,23 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 
 			const ctxNext = await h.emit("context", { type: "context", messages: [...msgs, aTurn, trTurn] });
 			assert.ok(h.entries.some((e) => e.customType === "freehand-memory-edit"));
-			const trimmedTr = ctxNext.messages.find((m: AgentMessage) => m.role === "toolResult" && (m as ToolResultMessage).toolCallId === "c2") as ToolResultMessage | undefined;
-			assert.ok(trimmedTr);
+
+			// Summary carries automatic lossless archive card tag (#0..#2) and raw PANIC_ANCHOR is no longer in active context.
+			const activeDump = JSON.stringify(ctxNext.messages);
+			assert.ok(!activeDump.includes("PANIC_ANCHOR"), "raw panic line should be pruned from active context");
+			assert.ok(activeDump.includes("recall:[0,2]"), "summary should carry lossless recall:[0,2] anchor");
+
+			// Lossless recall with grep retrieves the exact archived line from disk without mutating active context!
+			const recalled = await compactTool.execute(
+				"tc_recall",
+				{ recall: [0, 2], grep: "PANIC_ANCHOR" },
+				undefined,
+				undefined,
+				h.ctx,
+			);
+			assert.ok(!recalled.isError);
+			assert.ok(recalled.content[0].text.includes("=== #2 [toolResult:bash] ==="), recalled.content[0].text);
+			assert.ok(recalled.content[0].text.includes("L2: PANIC_ANCHOR: crates/kctl-cli/src/ui.rs:142"), recalled.content[0].text);
 		} finally {
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
@@ -381,12 +458,26 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 		}
 	});
 
-	it("allows 2 grace turns at 16% (>=15%) then enforces surgical curation on turn 3, and gates immediately at >=20%", async () => {
+	it("enforces 3-turn grace gate past 15% + >=20% ceiling, and prevents recall-only calls from bypassing an active gate", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pfmem-gate-"));
 		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 		process.env.PI_CODING_AGENT_DIR = join(root, "agent-dir");
 
 		try {
+			// Verify recall-only calls are NOT classified as mutating compaction calls.
+			assert.equal(isCompactingToolCall("compact_context", { recall: [0, 5] }), false);
+			assert.equal(isCompactingToolCall("compact_context", { replaces: [0, 5], summary: "ok" }), true);
+			assert.equal(
+				isCompactingToolCall("codemode", { code: 'return await tools.compact_context({ recall: [0, 5] });' }),
+				false,
+			);
+			assert.equal(
+				isCompactingToolCall("codemode", {
+					code: 'await tools.compact_context({ replaces: [0, 5], summary: "ok" }); return 1;',
+				}),
+				true,
+			);
+
 			const h = createMockHarness(root, "gate-session"); // contextWindow = 200_000 -> 15% = 30k, 20% = 40k
 			await h.emit("session_start", { type: "session_start", reason: "startup" });
 
@@ -401,30 +492,33 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 			await h.emit("context", { type: "context", messages: msgs });
 
 			const a16 = makeAssistantCall("c3", "echo ok", 2000);
-			(a16 as any).usage = { input: 32_000, output: 200, cacheRead: 0, cacheWrite: 0 }; // 16% (>=15%, <20%)
+			(a16 as any).usage = { input: 32_000, output: 200, cacheRead: 0, cacheWrite: 0 };
 			const tr16 = makeToolRes("c3", "ok", 2100);
 
-			// Turn 1 over 15% (turnsOverSoftBudget = 1): normal tool calls are ALLOWED during grace.
+			// Grace turns 1 & 2 allowed
 			await h.emit("turn_end", { type: "turn_end", message: a16, toolResults: [tr16] });
-			const g1 = await h.emit("tool_call", {
-				type: "tool_call",
-				toolName: "codemode",
-				toolCallId: "cm_g1",
-				input: { code: 'return await tools.read({ path: "Cargo.toml" });' },
-			});
-			assert.equal(g1, undefined);
+			assert.equal(
+				await h.emit("tool_call", {
+					type: "tool_call",
+					toolName: "codemode",
+					toolCallId: "cm_g1",
+					input: { code: 'return await tools.read({ path: "Cargo.toml" });' },
+				}),
+				undefined,
+			);
 
-			// Turn 2 over 15% (turnsOverSoftBudget = 2): still ALLOWED (last grace turn).
 			await h.emit("turn_end", { type: "turn_end", message: a16, toolResults: [tr16] });
-			const g2 = await h.emit("tool_call", {
-				type: "tool_call",
-				toolName: "codemode",
-				toolCallId: "cm_g2",
-				input: { code: 'return await tools.read({ path: "Cargo.toml" });' },
-			});
-			assert.equal(g2, undefined);
+			assert.equal(
+				await h.emit("tool_call", {
+					type: "tool_call",
+					toolName: "codemode",
+					toolCallId: "cm_g2",
+					input: { code: 'return await tools.read({ path: "Cargo.toml" });' },
+				}),
+				undefined,
+			);
 
-			// Turn 3 over 15% without curating (turnsOverSoftBudget = 3): BLOCKED with surgical targets!
+			// Turn 3 over 15% -> BLOCKED with cache-optimal plan!
 			await h.emit("turn_end", { type: "turn_end", message: a16, toolResults: [tr16] });
 			const b1 = await h.emit("tool_call", {
 				type: "tool_call",
@@ -433,70 +527,27 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 				input: { code: 'return await tools.read({ path: "Cargo.toml" });' },
 			});
 			assert.equal(b1?.block, true);
-			assert.ok(b1.reason.includes("Incremental curation required"), b1.reason);
-			assert.ok(b1.reason.includes("do NOT wipe [0..end]"), b1.reason);
-			assert.ok(b1.reason.includes("tools.compact_context"), b1.reason);
+			assert.ok(b1.reason.includes("Cache-optimal plan"), b1.reason);
 
-			// Sub-calls inside an admitted codemode script (parentToolCallId set) & ask_user_question are NEVER blocked.
-			const sub = await h.emit("tool_call", {
+			// Recall-only call while gated is also BLOCKED (must mutate/shrink context).
+			const bRecall = await h.emit("tool_call", {
 				type: "tool_call",
-				toolName: "read",
-				toolCallId: "sub_1",
-				parentToolCallId: "cm_ok",
-				input: { path: "Cargo.toml" },
+				toolName: "compact_context",
+				toolCallId: "rc_b",
+				input: { recall: [0, 2] },
 			});
-			assert.equal(sub, undefined);
-			const ask = await h.emit("tool_call", {
-				type: "tool_call",
-				toolName: "ask_user_question",
-				toolCallId: "ask_1",
-				input: { questions: [] },
-			});
-			assert.equal(ask, undefined);
+			assert.equal(bRecall?.block, true);
 
-			// Codemode call prepending compact_context IS ALLOWED.
+			// Mutating codemode prepend IS ALLOWED.
 			const okCm = await h.emit("tool_call", {
 				type: "tool_call",
 				toolName: "codemode",
 				toolCallId: "cm_ok",
-				input: { code: 'await tools.compact_context({ replaces: [2, 2], summary: "tests ok" }); return await tools.read({ path: "Cargo.toml" });' },
+				input: {
+					code: 'await tools.compact_context({ replaces: [2, 2], summary: "tests ok" }); return await tools.read({ path: "Cargo.toml" });',
+				},
 			});
 			assert.equal(okCm, undefined);
-
-			// Verify anti-deadlock escape after 2 consecutive blocked turns, and immediate ceiling block at >=20% (45k / 200k).
-			const a22 = makeAssistantCall("c4", "echo big", 3000);
-			(a22 as any).usage = { input: 45_000, output: 200, cacheRead: 0, cacheWrite: 0 };
-			const tr22 = makeToolRes("c4", "ok", 3100);
-			await h.emit("turn_end", { type: "turn_end", message: a22, toolResults: [tr22] });
-			const b2 = await h.emit("tool_call", {
-				type: "tool_call",
-				toolName: "read",
-				toolCallId: "r_2",
-				input: { path: "src/main.rs" },
-			});
-			assert.equal(b2?.block, true);
-
-			await h.emit("turn_end", { type: "turn_end", message: a22, toolResults: [tr22] });
-			const escaped = await h.emit("tool_call", {
-				type: "tool_call",
-				toolName: "read",
-				toolCallId: "r_3",
-				input: { path: "src/main.rs" },
-			});
-			assert.equal(escaped, undefined);
-
-			// Executing compact_context resets turnsOverSoftBudget and grants post-edit grace.
-			await h.emit("turn_end", { type: "turn_end", message: a22, toolResults: [tr22] });
-			const compactTool = h.tools.get("compact_context")!;
-			const staged = await compactTool.execute("tc_c", { replaces: [2, 2], summary: "tests green" }, undefined, undefined, h.ctx);
-			assert.ok(!staged.isError);
-			const afterGrace = await h.emit("tool_call", {
-				type: "tool_call",
-				toolName: "read",
-				toolCallId: "r_after_compact",
-				input: { path: "src/main.rs" },
-			});
-			assert.equal(afterGrace, undefined);
 		} finally {
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

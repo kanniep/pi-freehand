@@ -100,13 +100,27 @@ describe("formatMeterWithFill", () => {
 		assert.ok(!line.includes("12%!"), line);
 	});
 
-	it("flags fill at or above the 18% diminishing-return knee", () => {
+	it("flags fill at or above 18% and appends inline nudge when nudgePath is passed", () => {
 		const meta = createInitialMeta(1_050_000);
 		meta.turn = 9;
 		meta.lastContextTokens = 210_000;
 		meta.contextWindow = 1_050_000;
-		const line = formatMeterWithFill(meta);
-		assert.ok(line.includes("ctx 210k/1.05M 20%!"), line);
+		const plain = formatMeterWithFill(meta);
+		assert.ok(plain.includes("ctx 210k/1.05M 20%!"), plain);
+		assert.ok(!plain.includes("prune stale ranges"), plain);
+
+		const nudged = formatMeterWithFill(meta, "/tmp/session/transcript.jsonl");
+		assert.ok(nudged.includes("ctx 210k/1.05M 20%!"), nudged);
+		assert.ok(nudged.includes("prune stale ranges in /tmp/session/transcript.jsonl"), nudged);
+	});
+
+	it("omits inline nudge below 18% even when nudgePath is passed", () => {
+		const meta = createInitialMeta(1_050_000);
+		meta.turn = 3;
+		meta.lastContextTokens = 100_000;
+		meta.contextWindow = 1_050_000;
+		const line = formatMeterWithFill(meta, "/tmp/session/transcript.jsonl");
+		assert.ok(!line.includes("prune stale ranges"), line);
 	});
 
 	it("leaves the meter unchanged when the context window is unknown", () => {

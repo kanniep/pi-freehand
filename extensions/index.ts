@@ -45,37 +45,68 @@ function getSessionDir(sessionId: string): string {
 }
 
 const DIMINISHING_RETURN_RATIO = 0.18;
+const NUDGE_TURN_INTERVAL = 5;
+const NUDGE_RATIO_DELTA = 0.05;
 
 /**
- * Compact model-facing prompt section (~90 tokens), grounded in Microsoft FreeHand's
- * prompt.md (ownership + why + protocol + meter) plus the ~18% diminishing-return
- * knee (target <=20% of window). Injected via systemPromptOptions.sections so Pi
- * diffs only this section and keeps the normal prompt and cache prefix intact.
+ * Compact model-facing prompt section (~95 tokens), grounded in Microsoft FreeHand's
+ * prompt.md (ownership + why + protocol) plus an imperative trigger at >=18% fill
+ * (diminishing-return knee; keep <=20%). Injected via systemPromptOptions.sections
+ * so Pi diffs only this section and keeps the normal prompt and cache prefix intact.
  */
 export function buildTranscriptSection(transcriptPath: string): string {
 	return [
-		"Context is yours to manage: removing or condensing stale entries reduces overhead and keeps quality sharp (diminishing returns start ~18% of window; aim <=20%).",
+		"Context is yours to manage: removing or condensing stale entries reduces overhead and keeps quality sharp (diminishing returns start ~18% of window; keep <=20%).",
+		"When [m] flags ! (>=18%), condense completed subtasks or stale tool outputs in transcript.jsonl before continuing.",
 		`Editable context log (JSONL, integer "id" per line): ${transcriptPath}`,
 		'Append {"replaces":[start,end],"role":"user","content":"..."} to replace or prune earlier entries (omit "content" to drop; for one toolResult [id,id], omit "role" to keep pairing). Edits apply next turn.',
-		"Each turn appends a [m] meter (turn, ctx/win %, cache r/w/u, totals, cost, time; ! marks >=18%).",
 	].join("\n");
 }
 
 /**
- * Meter line with window-fill percentage and a 1-char "!" marker at >=18% fill:
- * "[m] t6 ctx 131k/1.05M 12% (...)" below 18%, "[m] t9 ctx 210k/1.05M 20%! (...)" at/above.
+ * Meter line with window-fill percentage and a 1-char "!" marker at >=18% fill.
+ * When `nudgePath` is provided and fill >=18%, appends a terse recency-edge cue
+ * with the exact transcript path (0 extra tokens below 18%).
  */
-export function formatMeterWithFill(meta: FreehandMeta): string {
+export function formatMeterWithFill(meta: FreehandMeta, nudgePath?: string): string {
 	const base = formatStatusLine(meta);
 	const ratio = getContextFillRatio(meta);
 	const pct = formatFillPercent(ratio);
 	if (!pct) return base;
-	const flag = ratio !== null && ratio >= DIMINISHING_RETURN_RATIO ? "!" : "";
-	return base.replace(/^(.*?ctx [~\d.kM]+\/[\d.kM]+)/, "$1 " + pct + flag);
+	const over = ratio !== null && ratio >= DIMINISHING_RETURN_RATIO;
+	const line = base.replace(/^(.*?ctx [~\d.kM]+\/[\d.kM]+)/, "$1 " + pct + (over ? "!" : ""));
+	if (!over || !nudgePath) return line;
+	return `${line}\n[m] >=18% ctx: prune stale ranges in ${nudgePath} via {"replaces":[start,end],"role":"user","content":"..."}`;
 }
 
 export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 	let manager: TranscriptManager | null = null;
+	let lastNudgeTurn: number | null = null;
+	let lastNudgeRatio: number | null = null;
+
+	function resetNudge(): void {
+		lastNudgeTurn = null;
+		lastNudgeRatio = null;
+	}
+
+	function shouldNudge(meta: FreehandMeta): boolean {
+		const ratio = getContextFillRatio(meta);
+		if (ratio === null || ratio < DIMINISHING_RETURN_RATIO) {
+			resetNudge();
+			return false;
+		}
+		if (
+			lastNudgeTurn === null ||
+			lastNudgeRatio === null ||
+			meta.turn - lastNudgeTurn >= NUDGE_TURN_INTERVAL ||
+			ratio - lastNudgeRatio >= NUDGE_RATIO_DELTA
+		) {
+			lastNudgeTurn = meta.turn;
+			lastNudgeRatio = ratio;
+			return true;
+		}
+		return false;
+	}
 
 	function ensureManager(ctx: ExtensionContext, loadFromDisk = false): TranscriptManager {
 		const sessionDir = getSessionDir(ctx.sessionManager.getSessionId() || "ephemeral");
@@ -98,15 +129,18 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (event, ctx) => {
 		manager = null;
+		resetNudge();
 		ensureManager(ctx, event.reason === "resume" || event.reason === "reload");
 	});
 
 	pi.on("session_shutdown", () => {
 		manager?.saveState();
 		manager = null;
+		resetNudge();
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
+		resetNudge();
 		ensureManager(ctx).resetFromMessages(getBranchMessages(ctx));
 	});
 
@@ -118,6 +152,7 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 	// Built-in compaction stays enabled as the overflow safety net; resync after it runs.
 	pi.on("session_compact", (_event, ctx) => {
 		if (!manager) return;
+		resetNudge();
 		manager.resetFromMessages(getBranchMessages(ctx));
 		manager.queueNote("[m] compacted; transcript resynced");
 		manager.saveState();
@@ -180,9 +215,13 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 
 		// Detect mid-turn edits before appending this turn so the prefix hash still matches disk.
 		const editCheck = manager.detectAndApplyEdits(ctx.model);
-		if (editCheck.applied) pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
+		if (editCheck.applied) {
+			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
+			resetNudge();
+		}
 
-		manager.appendTurn(assistant, event.toolResults, formatMeterWithFill(manager.meta));
+		const nudgePath = shouldNudge(manager.meta) ? manager.transcriptPath : undefined;
+		manager.appendTurn(assistant, event.toolResults, formatMeterWithFill(manager.meta, nudgePath));
 
 		if (!manager.meta.editedPending) manager.markAccepted();
 		manager.saveState();

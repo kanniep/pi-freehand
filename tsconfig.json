@@ -14,5 +14,5 @@
     "exactOptionalPropertyTypes": false,
     "types": ["node"]
   },
-  "include": ["extensions/**/*.ts", "test/**/*.ts"]
+  "include": ["extensions/**/*.ts", "test/**/*.ts", "scripts/**/*.ts"]
 }

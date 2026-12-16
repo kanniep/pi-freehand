@@ -108,6 +108,31 @@ pi update --extensions   # pull latest
 
 Reload **before** the current session crosses 15% so the two-regime planner is active at the next compaction.
 
+## Metrics & benchmarking
+
+**Cross-session KPI report** — authoritative values from each session's `state.json`, decontaminated meter series (assistant records are never scanned; meters must advance consecutively), and fold accounting:
+
+```bash
+npm run report            # markdown table across all sessions (+ legacy store)
+npm run report -- --json  # machine-readable
+```
+
+Columns: `turns/edits/rev` (state.json), `ctx` + `bud%` (context vs the 15% budget), `peak` (max ctx, % of window), `hit%` (lifetime cache-read share of input), `u/t` (recent avg uncached per turn), `folds/saved` (deduped `[m] edit` spans, est. chars saved), `$/t`, `gates` (CURATE GATE / hard-gate activations), `anomalies`.
+
+**CADOC-style replay benchmark** — replays each recorded transcript through counterfactual policies on the identical message stream and prices every LLM call with the prefix-cache cost model (`0.1 * cached + 1.0 * uncached`):
+
+```bash
+npm run bench             # all sessions: full vs actual vs immediate vs threshold
+npm run bench -- 01a27a5f # one session
+```
+
+- `full` — never compact (Full Context baseline)
+- `actual` — pi-sawtooth as it ran (patches applied at the next call after staging)
+- `immediate` — each patch applied at earliest eligibility (Yang et al.'s cache-thrash risk)
+- `threshold` — pending patches applied only when context exceeds 64k tokens
+
+`simU/realU` compares simulated uncached totals against the sum of real meter `u` values — the gap is real-prompt overhead (system prompt, tool schemas, trailers) beyond the compact JSONL estimates, so treat absolute numbers as relative units.
+
 ## Dev
 
 ```bash

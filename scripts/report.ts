@@ -43,6 +43,8 @@ export const METER_RE =
 	/\[m\] t(\d+)(?: #(\d+)\.\.(\d+))? ctx ([~\d.kM]+)\/([\d.kM]+)(?:-bud)?(?: ([\d.]+)%)?(?: \(([\d.]+)% of ([\d.kM]+)\))?(?: \(r([\d.kM]+)(?: w[\d.kM]+)? u([\d.kM]+)\))? tot ([\d.kM]+)\/([\d.kM]+)(?: \$(\d+(?:\.\d+)?))?/;
 const EDIT_RE = /\[m\] edit \[(\d+)\.\.(\d+)\]: (\d+)->(\d+) \(~?([\d.kM]+)->~?([\d.kM]+)\)/;
 const GATE_RE = /\"text\":\"\[m\] (?:CURATE GATE|Context hard gate|Context curation required)|\"content\":\"\[m\] (?:CURATE GATE|Context hard gate|Context curation required)/;
+// Coaching notes ride user-role meter trailers (assistant prose may quote them — never scanned).
+const NOTE_RE = /\[m\] (advisory|opportunistic|escalation)/g;
 
 export interface MeterSample {
 	turn: number;
@@ -84,6 +86,8 @@ interface SessionReport {
 	totalCost: number | null;
 	perTurnCost: number | null;
 	gateHits: number;
+	noteCounts: Record<string, number>;
+	notesActed: number;
 	errors: number;
 	errorTools: string;
 	recallCalls: number;
@@ -122,6 +126,9 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 
 	const meters: MeterSample[] = [];
 	const foldSpans = new Map<string, [number, number]>();
+	const noteEvents: Array<{ turn: number; type: string }> = [];
+	const foldTurns: number[] = [];
+	let lastMeterTurn = 0;
 	let gateHits = 0;
 	let errors = 0;
 	let recallCalls = 0;
@@ -139,6 +146,7 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 				// foreign meters jump ahead and stall the chain.
 				const ok = lastTurn === null || (turn > lastTurn && turn <= lastTurn + 2);
 				if (ok) {
+					lastMeterTurn = turn;
 					meters.push({
 						turn,
 						ctx: parseTok(m[4]!),
@@ -147,12 +155,18 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 						u: m[10] ? parseTok(m[10]) : 0,
 					});
 				}
+				if (line.includes('"role":"user"')) {
+					for (const n of line.matchAll(NOTE_RE)) {
+						noteEvents.push({ turn, type: n[1]! });
+					}
+				}
 			}
 			const e = EDIT_RE.exec(line);
 			if (e) {
 				const span = e[1] + ".." + e[2];
 				if (Number(e[2]) < nextEntryId && !foldSpans.has(span)) {
 					foldSpans.set(span, [parseTok(e[5]!), parseTok(e[6]!)]);
+					foldTurns.push(lastMeterTurn + 1);
 				}
 			}
 			if (GATE_RE.test(line)) gateHits += 1;
@@ -180,6 +194,10 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 			: null;
 	const totalCost = st.costUsd ?? null;
 
+	const noteCounts: Record<string, number> = {};
+	for (const n of noteEvents) noteCounts[n.type] = (noteCounts[n.type] ?? 0) + 1;
+	const notesActed = noteEvents.filter((n) => foldTurns.some((t) => t >= n.turn && t <= n.turn + 6)).length;
+
 	const anomalies: string[] = [];
 	if ((st.transcriptReverts ?? 0) > 0) anomalies.push("reverts=" + String(st.transcriptReverts));
 	if (gateHits > 0) anomalies.push("gateHits=" + String(gateHits));
@@ -205,6 +223,8 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 		totalCost,
 		perTurnCost: totalCost != null && turns > 0 ? Math.round((totalCost / turns) * 1000) / 1000 : null,
 		gateHits,
+		noteCounts,
+		notesActed,
 		errors,
 		errorTools: Array.from(errorTools.entries())
 			.sort((a, b) => b[1] - a[1])
@@ -263,10 +283,18 @@ function main(): void {
 	for (const r of rows) console.log(line(r));
 	console.log("");
 	for (const r of reports) {
+		const totalNotes = Object.values(r.noteCounts).reduce((s, x) => s + x, 0);
+		const notesStr = totalNotes > 0
+			? " notes=opp:" + String(r.noteCounts.opportunistic ?? 0) +
+				"/adv:" + String(r.noteCounts.advisory ?? 0) +
+				"/esc:" + String(r.noteCounts.escalation ?? 0) +
+				" acted=" + String(r.notesActed) + " (" + Math.round((r.notesActed / totalNotes) * 100) + "% within 6t)"
+			: "";
 		console.log(
 			r.id.slice(0, 8) +
 				" [" + r.store + "]: recallCalls=" + String(r.recallCalls) +
 				" isError=" + String(r.errors) + (r.errorTools ? " (" + r.errorTools + ")" : "") +
+				notesStr +
 				" total$=" + String(r.totalCost ?? "-"),
 		);
 	}

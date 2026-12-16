@@ -544,13 +544,16 @@ export function buildGateEscalationNote(
  * Below-gate opportunistic nudge: folding bulky outputs is cheap even under budget
  * (cached tokens still cost 0.1x each), so offer the planner's tail-surgical batch.
  */
-export function buildOpportunisticNote(plan: SurgicalCurationPlan, bulkyTotalTokens: number): string | null {
+export function buildOpportunisticNote(plan: SurgicalCurationPlan, bulkyTotalTokens: number, noticeCount = 1): string | null {
 	if (bulkyTotalTokens < 12_000) return null;
 	if (plan.suggestedCallArg.includes("start, end")) return null;
+	const nag = noticeCount >= 3
+		? " (notice #" + String(noticeCount) + ": the CURATE GATE will force a fold at 15% regardless — folding the suggested batch now is cheaper than waiting)"
+		: "";
 	return (
 		"[m] opportunistic (below gate): ~" + formatCompactTokens(bulkyTotalTokens) +
 		" of bulky outputs can fold cheaply (" + plan.landmarks +
-		") — cached tokens still cost 0.1x; optional compact_context(" + plan.suggestedCallArg + ")"
+		") — cached tokens still cost 0.1x; optional compact_context(" + plan.suggestedCallArg + ")" + nag
 	);
 }
 
@@ -727,6 +730,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let consecutiveBlockedTurns = 0;
 	let lastBlockedTurn: number | null = null;
 	let lastGateRecovery: { turn: number; ratioAfter: number } | null = null;
+	let opportunisticNotices = 0;
 
 	function resetGateState(): void {
 		stagedThisTurn = false;
@@ -984,6 +988,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			recordSuccessfulCuration(m.meta.turn);
 			const ratioAfter = getContextFillRatio(m.meta);
 			lastGateRecovery = ratioAfter !== null ? { turn: m.meta.turn, ratioAfter } : null;
+			opportunisticNotices = 0;
 		}
 		m.syncWithSourceMessages(event.messages);
 		m.flushNotes();
@@ -1063,8 +1068,13 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		if (!overSoft && ratio !== null && ratio >= SOFT_BUDGET_RATIO * 0.5) {
 			const oppPlan = planSurgicalCuration(activeBeforeTurn, excessTok);
 			const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
-			const note = buildOpportunisticNote(oppPlan, bulkyTotal);
-			if (note) statusLine += "\n" + note;
+			const note = buildOpportunisticNote(oppPlan, bulkyTotal, opportunisticNotices + 1);
+			if (note) {
+				opportunisticNotices += 1;
+				statusLine += "\n" + note;
+			}
+		} else {
+			opportunisticNotices = 0;
 		}
 		manager.appendTurn(assistant, event.toolResults, statusLine);
 

@@ -670,5 +670,9 @@ describe("break-even advisory & opportunistic nudge", () => {
 		assert.equal(buildOpportunisticNote(concrete, 5_000), null);
 		const note = buildOpportunisticNote(concrete, 20_000);
 		assert.ok(note !== null && note.includes("opportunistic (below gate)"));
+		assert.ok(note !== null && !note.includes("notice #"));
+		const nag = buildOpportunisticNote(concrete, 20_000, 3);
+		assert.ok(nag !== null && nag.includes("notice #3"));
+		assert.ok(nag !== null && nag.includes("CURATE GATE will force"));
 	});
 });

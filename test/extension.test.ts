@@ -1,5 +1,5 @@
 /**
- * Lifecycle & unit tests for pi-freehand-memory:
+ * Lifecycle & unit tests for pi-sawtooth:
  * - Prompt-section injection (byte-stable, no prompt swap)
  * - Cache-optimal two-regime planner (Regime 1 tail-surgical vs Regime 2 sawtooth fold,
  *   anti-early-head-nibble break-even check, ~24k Hot Tail, AgentFold 18k summary rollup)
@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
-import freehandMemoryExtension, {
+import sawtoothExtension, {
 	buildCompactionLandmarks,
 	formatMeterWithFill,
 	isCompactingToolCall,
@@ -108,7 +108,7 @@ function createMockHarness(cwd: string, sessionId: string): MockHarness {
 		},
 	};
 
-	freehandMemoryExtension(pi as any);
+	sawtoothExtension(pi as any);
 	return harness;
 }
 
@@ -304,7 +304,7 @@ describe("formatMeterWithFill & cache-optimal two-regime planner", () => {
 	});
 });
 
-describe("pi-freehand-memory extension lifecycle, compact_context & lossless recall", () => {
+describe("pi-sawtooth extension lifecycle, compact_context & lossless recall", () => {
 	it("injects byte-stable transcript prompt section with 4 anchors + recall docs and registers compact_context", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pfmem-"));
 		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -432,7 +432,7 @@ describe("pi-freehand-memory extension lifecycle, compact_context & lossless rec
 			await h.emit("turn_end", { type: "turn_end", message: aTurn, toolResults: [trTurn] });
 
 			const ctxNext = await h.emit("context", { type: "context", messages: [...msgs, aTurn, trTurn] });
-			assert.ok(h.entries.some((e) => e.customType === "freehand-memory-edit"));
+			assert.ok(h.entries.some((e) => e.customType === "sawtooth-edit"));
 
 			// Summary carries automatic lossless archive card tag (#0..#2) and raw PANIC_ANCHOR is no longer in active context.
 			const activeDump = JSON.stringify(ctxNext.messages);
@@ -592,7 +592,7 @@ describe("pi-freehand-memory extension lifecycle, compact_context & lossless rec
 			} as unknown as AssistantMessage;
 			await h.emit("turn_end", { type: "turn_end", message: aErr, toolResults: [] });
 
-			assert.ok(h.entries.some((e) => e.customType === "freehand-memory-revert"));
+			assert.ok(h.entries.some((e) => e.customType === "sawtooth-revert"));
 			assert.ok(h.notifications.some((n) => n.message.includes("reverted transcript")));
 		} finally {
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

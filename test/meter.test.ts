@@ -15,7 +15,7 @@ import {
 	recordTurnUsage,
 } from "../extensions/meter.ts";
 
-describe("Freehand compact cache-aware meter", () => {
+describe("Sawtooth compact cache-aware meter", () => {
 	it("formats compact [m] meter with r/w/u cache split and cumulative totals", () => {
 		const startedAt = 1_700_000_000_000;
 		const meta = createInitialMeta(200_000, startedAt);

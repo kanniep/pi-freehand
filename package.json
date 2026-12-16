@@ -1,20 +1,20 @@
 {
-  "name": "pi-freehand-memory",
+  "name": "pi-sawtooth",
   "version": "0.1.0",
-  "description": "FreeHand transcript-curation mechanism for standard Pi: append-only editable transcript, edit adoption, revert safety net, [m] meter. No mode toggle, no prompt swap, no tool gating. Fork of xiyanzhou/pi-freehand.",
+  "description": "Cache-optimal self-managed working memory for standard Pi: append-only editable transcript, two-regime cache-aware compaction planner (tail-surgical + sawtooth fold), lossless recall, [m] budget meter. Hard fork of xiyanzhou/pi-freehand.",
   "type": "module",
   "license": "MIT",
   "author": "Xiyan Zhou (upstream), trimmed fork",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/xiyanzhou/pi-freehand.git"
+    "url": "git+https://github.com/kanniep/pi-sawtooth.git"
   },
   "keywords": [
     "pi-package",
     "pi-extension",
     "pi",
     "pi-coding-agent",
-    "freehand",
+    "sawtooth",
     "context-management"
   ],
   "files": [

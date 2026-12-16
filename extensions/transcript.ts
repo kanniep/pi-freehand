@@ -1,5 +1,5 @@
 /**
- * Append-only JSONL editable transcript manager for pi-freehand.
+ * Append-only JSONL editable transcript manager for pi-sawtooth.
  */
 
 import { createHash } from "node:crypto";
@@ -20,7 +20,7 @@ import type {
 import {
 	createInitialMeta,
 	formatCompactTokens,
-	type FreehandMeta,
+	type SawtoothMeta,
 	type TranscriptEditEvent,
 	type TranscriptRevertEvent,
 } from "./meter.ts";
@@ -120,7 +120,7 @@ export interface RecallEntriesResult {
 }
 
 interface PersistedState {
-	meta: FreehandMeta;
+	meta: SawtoothMeta;
 	sidecars: Record<number, StoredSidecar>;
 	absorbedKeys: string[];
 	sourceFirstKey: string | null;
@@ -510,7 +510,7 @@ function rehydrateMessage(
 
 	if (record.role === "user" && sidecar) {
 		if (sidecar.role === "custom") {
-			return { customType: "freehand-note", display: false, ...sidecar.meta, role: "custom", content: normalizeTextOrImage(record.content, false, cwd, maxBytes), timestamp: ts } as AgentMessage;
+			return { customType: "sawtooth-note", display: false, ...sidecar.meta, role: "custom", content: normalizeTextOrImage(record.content, false, cwd, maxBytes), timestamp: ts } as AgentMessage;
 		}
 		if ((sidecar.role === "compactionSummary" || sidecar.role === "branchSummary") && typeof record.content === "string") {
 			return { ...sidecar.meta, role: sidecar.role, summary: record.content, timestamp: ts } as AgentMessage;
@@ -608,7 +608,7 @@ function attachTrailerToToolResult(tr: ToolResultMessage, trailer: string): Tool
 export class TranscriptManager {
 	public readonly sessionDir: string;
 	public readonly transcriptPath: string;
-	public meta: FreehandMeta;
+	public meta: SawtoothMeta;
 
 	private readonly statePath: string;
 	private readonly lastGoodPath: string;

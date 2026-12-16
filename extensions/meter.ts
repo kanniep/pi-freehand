@@ -6,7 +6,7 @@ import type { Usage } from "@earendil-works/pi-ai";
 
 export type AutoCompactionMode = "off" | "overflow" | "on";
 
-export interface FreehandMeta {
+export interface SawtoothMeta {
 	startedAt: number;
 	turn: number;
 	transcriptEdits: number;
@@ -43,7 +43,7 @@ export interface TranscriptRevertEvent {
 	itemsRestored: number;
 }
 
-export function createInitialMeta(contextWindow: number | null = null, nowMs = Date.now()): FreehandMeta {
+export function createInitialMeta(contextWindow: number | null = null, nowMs = Date.now()): SawtoothMeta {
 	return {
 		startedAt: nowMs,
 		turn: 0,
@@ -67,7 +67,7 @@ export function createInitialMeta(contextWindow: number | null = null, nowMs = D
 	};
 }
 
-export function recordTurnUsage(meta: FreehandMeta, usage: Usage | undefined, contextWindow: number | null): void {
+export function recordTurnUsage(meta: SawtoothMeta, usage: Usage | undefined, contextWindow: number | null): void {
 	meta.turn += 1;
 	if (contextWindow && contextWindow > 0) meta.contextWindow = contextWindow;
 	if (!usage) return;
@@ -114,7 +114,7 @@ export function formatCompactTokens(tokens: number): string {
  * Format the compact one-line `[m]` meter sent to the model (~20 tokens).
  * Exposes cache read (r), cache write (w), and uncached (u) split without redundant zeros.
  */
-export function formatStatusLine(meta: FreehandMeta, nowMs = Date.now()): string {
+export function formatStatusLine(meta: SawtoothMeta, nowMs = Date.now()): string {
 	const mins = Math.max(0, (nowMs - meta.startedAt) / 60_000);
 	const isEst = meta.contextEstimate !== null;
 	const ctx = isEst ? meta.contextEstimate! : meta.lastContextTokens;
@@ -136,7 +136,7 @@ export function formatStatusLine(meta: FreehandMeta, nowMs = Date.now()): string
  * Format the complete, full-precision meter line for TUI/human display (zero LLM tokens).
  * Never abbreviates numbers or omits zero cache_read/cache_write/uncached/cost fields.
  */
-export function formatFullMeterLine(meta: FreehandMeta, nowMs = Date.now()): string {
+export function formatFullMeterLine(meta: SawtoothMeta, nowMs = Date.now()): string {
 	const mins = Math.max(0, (nowMs - meta.startedAt) / 60_000);
 	const isEst = meta.contextEstimate !== null;
 	const ctx = isEst ? meta.contextEstimate! : meta.lastContextTokens;
@@ -161,7 +161,7 @@ export function formatFullMeterLine(meta: FreehandMeta, nowMs = Date.now()): str
 	);
 }
 
-export function getContextFillRatio(meta: FreehandMeta): number | null {
+export function getContextFillRatio(meta: SawtoothMeta): number | null {
 	if (!meta.contextWindow || meta.contextWindow <= 0) return null;
 	return Math.max(0, Math.min(1, (meta.contextEstimate ?? meta.lastContextTokens) / meta.contextWindow));
 }

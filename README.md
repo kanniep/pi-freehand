@@ -1,10 +1,10 @@
-# pi-freehand-memory
+# pi-sawtooth
 
 **Cache-optimal self-managed working memory for standard Pi** — no mode switch, no tool gating, no external compactor.
 
 A working-memory layer that lets the model watch and edit its own append-only transcript, pruning and folding context to stay under a 15% soft budget while **respecting prefix-cache geometry** so every compaction is a net cost *win*, not a cache-busting loss.
 
-Fork of [xiyanzhou/pi-freehand](https://github.com/xiyanzhou/pi-freehand) (MIT).
+Hard fork of [xiyanzhou/pi-freehand](https://github.com/xiyanzhou/pi-freehand) (MIT), renamed `pi-freehand-memory` → `pi-sawtooth` after the core was rewritten around prefix-cache economics.
 
 ---
 
@@ -96,7 +96,7 @@ compact_context({
 Registered as a git extension in `~/.pi/agent/settings.json`:
 
 ```json
-{ "extensions": ["git:github.com/kanniep/pi-freehand"] }
+{ "extensions": ["git:github.com/kanniep/pi-sawtooth"] }
 ```
 
 Then:
@@ -118,4 +118,4 @@ Tests cover the two-regime planner (Regime 1 vs Regime 2 selection, anti-early-h
 
 ## License
 
-MIT — © Xiyan Zhou (upstream) and the Microsoft FreeHand authors (original design).
+MIT — © Xiyan Zhou (upstream fork origin) and the Microsoft FreeHand authors (original editable-transcript design).

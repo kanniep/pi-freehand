@@ -1,5 +1,5 @@
 /**
- * pi-freehand-memory — Cache-optimal self-managed context for standard Pi.
+ * pi-sawtooth — Cache-optimal self-managed working memory for standard Pi.
  *
  * Synthesizes findings from:
  * - FreeHand (Microsoft, arXiv:2612.02442): mutable append-only transcript + [m] meter
@@ -16,8 +16,8 @@
  *   multi-scale summary consolidation and byte-identical prompt prefixes.
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -27,7 +27,7 @@ import {
 	formatFillPercent,
 	formatFullMeterLine,
 	formatStatusLine,
-	type FreehandMeta,
+	type SawtoothMeta,
 	getContextFillRatio,
 	recordTurnUsage,
 	type TranscriptEditEvent,
@@ -35,8 +35,8 @@ import {
 } from "./meter.ts";
 import { type ActiveEntry, type CompactionPatchInput, TranscriptManager } from "./transcript.ts";
 
-const EDIT_ENTRY_TYPE = "freehand-memory-edit";
-const REVERT_ENTRY_TYPE = "freehand-memory-revert";
+const EDIT_ENTRY_TYPE = "sawtooth-edit";
+const REVERT_ENTRY_TYPE = "sawtooth-revert";
 
 export const SOFT_BUDGET_RATIO = 0.15;
 export const TARGET_POST_PRUNE_RATIO = 0.11;
@@ -62,7 +62,20 @@ function getBranchMessages(ctx: ExtensionContext): AgentMessage[] {
 
 function getSessionDir(sessionId: string): string {
 	const safe = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96) || "default";
-	return join(getAgentDir(), "freehand-memory", "sessions", safe);
+	const dir = join(getAgentDir(), "pi-sawtooth", "sessions", safe);
+	if (!existsSync(dir)) {
+		// One-time migration from the legacy pi-freehand-memory data dir (atomic dir rename).
+		const legacy = join(getAgentDir(), "freehand-memory", "sessions", safe);
+		if (existsSync(legacy)) {
+			mkdirSync(dirname(dir), { recursive: true });
+			try {
+				renameSync(legacy, dir);
+			} catch {
+				// concurrent migration or cross-device move; fall through to a fresh dir
+			}
+		}
+	}
+	return dir;
 }
 
 function entryTextPreview(entry: ActiveEntry): { text: string; chars: number } {
@@ -510,7 +523,7 @@ export interface FormatMeterOptions {
  * Meter line denominated against the 15% soft working budget, showing exact excess,
  * cache-optimal curation candidate, and the 3-turn countdown ("!" grace, "!!" active gate).
  */
-export function formatMeterWithFill(meta: FreehandMeta, opts?: FormatMeterOptions | string): string {
+export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOptions | string): string {
 	const resolved: FormatMeterOptions =
 		typeof opts === "string" ? { nudge: true } : (opts ?? {});
 	let line = formatStatusLine(meta);
@@ -616,7 +629,7 @@ const CompactContextParams = Type.Object({
 	),
 });
 
-export default function freehandMemoryExtension(pi: ExtensionAPI): void {
+export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let manager: TranscriptManager | null = null;
 	let stagedThisTurn = false;
 	let turnsOverSoftBudget = 0;
@@ -876,7 +889,7 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 				const reverted = manager.revertToLastGood(reason, ctx.model);
 				if (reverted) {
 					pi.appendEntry<TranscriptRevertEvent>(REVERT_ENTRY_TYPE, reverted);
-					if (ctx.hasUI) ctx.ui.notify(`freehand-memory reverted transcript: ${reason.slice(0, 120)}`, "warning");
+					if (ctx.hasUI) ctx.ui.notify(`pi-sawtooth reverted transcript: ${reason.slice(0, 120)}`, "warning");
 				}
 			}
 			manager.saveState();

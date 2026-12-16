@@ -17,7 +17,7 @@ const TINY_PNG = Buffer.from(
 	"base64",
 );
 
-function makeTempDir(prefix = "pi-freehand-test-"): string {
+function makeTempDir(prefix = "pi-sawtooth-test-"): string {
 	return mkdtempSync(join(tmpdir(), prefix));
 }
 

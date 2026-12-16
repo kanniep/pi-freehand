@@ -5,8 +5,8 @@
  * - Append-only editable transcript.jsonl + auto-snapped tool-pair boundaries.
  * - Native `compact_context` tool (1-step compaction in codemode or direct calls)
  *   with CLM shrink-guard validation, backed by the same transcript.jsonl log.
- * - Budget-denominated [m] meter (18% soft working budget) + every-turn 0-turn
- *   codemode prepend hint above 18% + hard `tool_call` gate at >=25% with
+ * - Budget-denominated [m] meter (15% soft working budget) + every-turn 0-turn
+ *   codemode prepend hint above 15% + hard `tool_call` gate at >=25% with
  *   anti-deadlock grace bypasses.
  * - Revert-to-last-good when the provider rejects an edited transcript.
  */
@@ -33,7 +33,7 @@ import { type ActiveEntry, TranscriptManager } from "./transcript.ts";
 const EDIT_ENTRY_TYPE = "freehand-memory-edit";
 const REVERT_ENTRY_TYPE = "freehand-memory-revert";
 
-export const SOFT_BUDGET_RATIO = 0.18;
+export const SOFT_BUDGET_RATIO = 0.15;
 export const HARD_GATE_RATIO = 0.25;
 const POST_EDIT_GRACE_TURNS = 2;
 const MAX_CONSECUTIVE_BLOCKED_TURNS = 2;
@@ -88,7 +88,7 @@ export function computeSafeCutoffId(entries: ActiveEntry[]): number | null {
 
 /**
  * Build a compact 1-line landmark map of active entries so the model can pick
- * [start, end] in zero inspection turns when >=18% fill triggers compaction.
+ * [start, end] in zero inspection turns when >=15% fill triggers compaction.
  */
 export function buildCompactionLandmarks(entries: ActiveEntry[]): string {
 	if (entries.length === 0) return "";
@@ -151,13 +151,13 @@ export function isCompactingToolCall(toolName: string, input: unknown): boolean 
 
 /**
  * Compact model-facing prompt section (~90 tokens). Denominates context against
- * the 18% soft working budget, teaches the 0-extra-turn codemode prepend pattern,
+ * the 15% soft working budget, teaches the 0-extra-turn codemode prepend pattern,
  * and documents the >=25% hard tool gate.
  */
 export function buildTranscriptSection(transcriptPath: string): string {
 	return [
-		"Context budget: keep active context <=18% of window (shown in [m] as ctx X/Y-bud; hard gate at 25%).",
-		"When [m] flags ! (>=18%), compact completed subtask turns or bulky tool outputs ([id,id]) via compact_context({replaces:[start,end], summary}) — prepend await tools.compact_context(...) inside your next codemode script for 0 extra turns. At >=25% (!!), non-compacting tool calls are blocked until compact_context runs. Boundaries auto-snap to valid toolCall/toolResult pairs.",
+		"Context budget: keep active context <=15% of window (shown in [m] as ctx X/Y-bud; hard gate at 25%).",
+		"When [m] flags ! (>=15%), compact completed subtask turns or bulky tool outputs ([id,id]) via compact_context({replaces:[start,end], summary}) — prepend await tools.compact_context(...) inside your next codemode script for 0 extra turns. At >=25% (!!), non-compacting tool calls are blocked until compact_context runs. Boundaries auto-snap to valid toolCall/toolResult pairs.",
 		`Backing log (JSONL, integer "id" per line, also editable via append): ${transcriptPath}`,
 	].join("\n");
 }
@@ -170,9 +170,9 @@ export interface FormatMeterOptions {
 }
 
 /**
- * Meter line denominated against the 18% soft working budget (killing the /1M
- * denominator illusion), with "!" at >=18% and "!!" at >=25% hard gate.
- * When `nudge` is true at >=18%, appends a 1-line zero-turn prepend hint (0 tokens <18%).
+ * Meter line denominated against the 15% soft working budget (killing the /1M
+ * denominator illusion), with "!" at >=15% and "!!" at >=25% hard gate.
+ * When `nudge` is true at >=15%, appends a 1-line zero-turn prepend hint (0 tokens <15%).
  */
 export function formatMeterWithFill(meta: FreehandMeta, opts?: FormatMeterOptions | string): string {
 	const resolved: FormatMeterOptions =
@@ -205,7 +205,7 @@ export function formatMeterWithFill(meta: FreehandMeta, opts?: FormatMeterOption
 	if (overHard) {
 		return `${line}\n[m] HARD GATE >=25%${suffix}: NON-COMPACTING CALLS BLOCKED — prepend await tools.compact_context({replaces:${spanStr}, summary:"..."}) first`;
 	}
-	return `${line}\n[m] OVER 18% budget${suffix}: prepend await tools.compact_context({replaces:${spanStr}, summary:"..."}) in your next call (0 extra turns)`;
+	return `${line}\n[m] OVER 15% budget${suffix}: prepend await tools.compact_context({replaces:${spanStr}, summary:"..."}) in your next call (0 extra turns)`;
 }
 
 const CompactContextParams = Type.Object({
@@ -369,7 +369,7 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 				: `Call compact_context({ replaces: ${spanStr}, summary: "<completed work, files/decisions, verified state, next step>" }) before or alongside your next tool call.`;
 		return {
 			block: true,
-			reason: `[m] Context hard gate: ${formatCompactTokens(ctxTok)} (${pct} of ${formatCompactTokens(winTok)}) exceeds the 25% ceiling (18% target budget = ${formatCompactTokens(budTok)}). ${action}${landmarks ? ` Landmarks — ${landmarks}` : ""}`,
+			reason: `[m] Context hard gate: ${formatCompactTokens(ctxTok)} (${pct} of ${formatCompactTokens(winTok)}) exceeds the 25% ceiling (15% target budget = ${formatCompactTokens(budTok)}). ${action}${landmarks ? ` Landmarks — ${landmarks}` : ""}`,
 		};
 	});
 

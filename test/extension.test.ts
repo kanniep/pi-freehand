@@ -1,7 +1,7 @@
 /**
  * Lifecycle & unit tests for pi-freehand-memory:
  * - Prompt-section injection (no prompt swap)
- * - Budget-denominated [m] meter (#first..last IDs, 18% soft budget, >=25% hard gate, 0-turn hint)
+ * - Budget-denominated [m] meter (#first..last IDs, 15% soft budget, >=25% hard gate, 0-turn hint)
  * - Auto-snapping [start, end] across toolCall/toolResult boundaries & multi-round prefix compactions
  * - Native compact_context tool (range compaction, in-place toolResult trim, shrink guard)
  * - >=25% tool_call hard gate (blocks non-compacting calls, allows codemode prepend + sub-calls,
@@ -132,20 +132,20 @@ function makeToolRes(callId: string, text: string, ts = 2100): ToolResultMessage
 }
 
 describe("formatMeterWithFill & landmarks", () => {
-	it("denominates against 18% working budget without flag below 18%", () => {
+	it("denominates against 15% working budget without flag below 15%", () => {
 		const meta = createInitialMeta(1_050_000);
 		meta.turn = 6;
 		meta.lastContextTokens = 131_000;
 		meta.contextWindow = 1_050_000;
 		const line = formatMeterWithFill(meta, { idSpan: [0, 42] });
-		assert.ok(line.includes("[m] t6 #0..42 ctx 131k/189k-bud (12% of 1.05M) "), line);
+		assert.ok(line.includes("[m] t6 #0..42 ctx 131k/158k-bud (12% of 1.05M) "), line);
 		assert.ok(!line.includes("!"), line);
 	});
 
-	it("flags soft budget at 18-25% (!) and hard gate at >=25% (!!) with 0-turn codemode prepend hint", () => {
+	it("flags soft budget at 15-25% (!) and hard gate at >=25% (!!) with 0-turn codemode prepend hint", () => {
 		const meta = createInitialMeta(1_000_000);
 		meta.turn = 9;
-		meta.lastContextTokens = 210_000;
+		meta.lastContextTokens = 160_000;
 		meta.contextWindow = 1_000_000;
 
 		const soft = formatMeterWithFill(meta, {
@@ -154,8 +154,8 @@ describe("formatMeterWithFill & landmarks", () => {
 			suggestedSpan: [0, 112],
 			landmarks: 'turns: #0 "Build kctl-rs" | big: #44(38kc) | safe end <=#112',
 		});
-		assert.ok(soft.includes("ctx 210k/180k-bud (21% of 1M; gate 25%)!"), soft);
-		assert.ok(soft.includes('OVER 18% budget'), soft);
+		assert.ok(soft.includes("ctx 160k/150k-bud (16% of 1M; gate 25%)!"), soft);
+		assert.ok(soft.includes('OVER 15% budget'), soft);
 		assert.ok(soft.includes('prepend await tools.compact_context({replaces:[0, 112], summary:"..."})'), soft);
 
 		meta.lastContextTokens = 565_000;
@@ -165,12 +165,12 @@ describe("formatMeterWithFill & landmarks", () => {
 			suggestedSpan: [0, 526],
 			landmarks: 'turns: #0 "Build kctl-rs" | safe end <=#526',
 		});
-		assert.ok(hard.includes("ctx 565k/180k-bud (56% of 1M; GATE >=25%)!!"), hard);
+		assert.ok(hard.includes("ctx 565k/150k-bud (56% of 1M; GATE >=25%)!!"), hard);
 		assert.ok(hard.includes("HARD GATE >=25%"), hard);
 		assert.ok(hard.includes("NON-COMPACTING CALLS BLOCKED"), hard);
 	});
 
-	it("omits inline nudge below 18% even when nudge is true", () => {
+	it("omits inline nudge below 15% even when nudge is true", () => {
 		const meta = createInitialMeta(1_050_000);
 		meta.turn = 3;
 		meta.lastContextTokens = 100_000;

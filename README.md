@@ -9,7 +9,7 @@ Fork of [xiyanzhou/pi-freehand](https://github.com/xiyanzhou/pi-freehand) (MIT),
 
 ## Two-tier budget enforcement
 
-- **Soft budget (`18%` of window):** `[m]` denominates against the 18% target (`ctx 210k/180k-bud (21% of 1M; gate 25%)!`) and appends a 1-line landmark + ready-to-run `tools.compact_context` prepend hint on every turn over 18% (0 extra tokens below 18%).
+- **Soft budget (`15%` of window):** `[m]` denominates against the 15% target (`ctx 160k/150k-bud (16% of 1M; gate 25%)!`) and appends a 1-line landmark + ready-to-run `tools.compact_context` prepend hint on every turn over 15% (0 extra tokens below 15%).
 - **Hard gate (`>=25%` of window):** `tool_call` hook blocks non-compacting top-level tool calls with exact `[start, end]` landmarks until `compact_context` runs (alone or prepended at the top of a `codemode` script). Sub-calls inside `codemode`, `ask_user_question`, a 2-turn post-edit grace window, and a 2-turn consecutive-block escape hatch prevent deadlocks.
 
 All normal Pi tools, `AGENTS.md`, and built-in overflow compaction remain untouched. `/transcript status|edit|revert|reset` manages the log manually.

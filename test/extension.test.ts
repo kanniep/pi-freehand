@@ -21,6 +21,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import sawtoothExtension, {
 	buildBreakEvenAdvisory,
+	buildGateEscalationNote,
 	buildOpportunisticNote,
 	buildCompactionLandmarks,
 	computeBreakEvenTurns,
@@ -652,6 +653,15 @@ describe("break-even advisory & opportunistic nudge", () => {
 		assert.ok(withAlt !== null && withAlt.includes("sawtooth fold"));
 		const placeholderAlt = buildBreakEvenAdvisory(bad, planStub);
 		assert.ok(placeholderAlt !== null && !placeholderAlt.includes("sawtooth"));
+	});
+
+	it("buildGateEscalationNote fires on quick re-crossings after minimal shaves", () => {
+		assert.equal(buildGateEscalationNote(null, 100), null);
+		assert.equal(buildGateEscalationNote({ turn: 90, ratioAfter: 0.13 }, 100), null);
+		assert.equal(buildGateEscalationNote({ turn: 98, ratioAfter: 0.1 }, 100), null);
+		const note = buildGateEscalationNote({ turn: 98, ratioAfter: 0.13 }, 100);
+		assert.ok(note !== null && note.includes("re-crossed within 2t"));
+		assert.ok(note.includes("sawtooth fold"));
 	});
 
 	it("buildOpportunisticNote requires >=12k bulky tokens and a concrete plan", () => {

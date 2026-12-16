@@ -521,6 +521,26 @@ export function buildBreakEvenAdvisory(
 }
 
 /**
+ * Escalation when a gate recovery barely shaved and re-crossed the budget quickly:
+ * minimal shaves re-cross within a few turns and each re-crossing fold busts suffix
+ * cache — one sawtooth fold (the full suggested span) reaches ~11% and stays there.
+ */
+export function buildGateEscalationNote(
+	lastRecovery: { turn: number; ratioAfter: number } | null,
+	currentTurn: number,
+): string | null {
+	if (!lastRecovery) return null;
+	const turnsSince = currentTurn - lastRecovery.turn;
+	if (turnsSince < 0 || turnsSince > 6) return null;
+	if (lastRecovery.ratioAfter < 0.12) return null;
+	return (
+		"[m] escalation: the last shave left context at " + Math.round(lastRecovery.ratioAfter * 100) +
+		"% and re-crossed within " + String(turnsSince) + "t; each re-crossing fold busts suffix cache. " +
+		"One sawtooth fold (the full suggested span) reaches ~11% and breaks even immediately."
+	);
+}
+
+/**
  * Below-gate opportunistic nudge: folding bulky outputs is cheap even under budget
  * (cached tokens still cost 0.1x each), so offer the planner's tail-surgical batch.
  */
@@ -585,6 +605,7 @@ export interface FormatMeterOptions {
 	suggestedSpan?: [number, number] | null;
 	turnsOverSoftBudget?: number;
 	nudge?: boolean;
+	escalationNote?: string;
 }
 
 /**
@@ -633,10 +654,11 @@ export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOption
 			: '{replaces:[start, end], summary:"..."}');
 	const suffix = resolved.landmarks ? ` (${resolved.landmarks})` : "";
 	const shaveStr = formatCompactTokens(excessTok);
+	const esc = resolved.escalationNote ? "\n" + resolved.escalationNote : "";
 	if (gateActive) {
-		return `${line}\n[m] CURATE GATE (target <15%, shave ~${shaveStr})${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) first`;
+		return `${line}\n[m] CURATE GATE (target <15%, shave ~${shaveStr})${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) first${esc}`;
 	}
-	return `${line}\n[m] OVER 15% (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) in next call (0 extra turns)`;
+	return `${line}\n[m] OVER 15% (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) in next call (0 extra turns)${esc}`;
 }
 
 const SingleEditSchema = Type.Object({
@@ -704,6 +726,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let graceUntilTurn: number | null = null;
 	let consecutiveBlockedTurns = 0;
 	let lastBlockedTurn: number | null = null;
+	let lastGateRecovery: { turn: number; ratioAfter: number } | null = null;
 
 	function resetGateState(): void {
 		stagedThisTurn = false;
@@ -711,6 +734,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		graceUntilTurn = null;
 		consecutiveBlockedTurns = 0;
 		lastBlockedTurn = null;
+		lastGateRecovery = null;
 	}
 
 	function recordSuccessfulCuration(currentTurn: number): void {
@@ -893,6 +917,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const targetTok = Math.round(winTok * TARGET_POST_PRUNE_RATIO);
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
 		const plan = planSurgicalCuration(entries, excessTok);
+		const escalation = buildGateEscalationNote(lastGateRecovery, m.meta.turn);
 		const pct = formatFillPercent(ratio) ?? ">=15%";
 		const why = overCeiling
 			? `${formatCompactTokens(ctxTok)} (${pct} of ${formatCompactTokens(winTok)}) reached the 20% ceiling (15% budget = ${formatCompactTokens(budTok)})`
@@ -903,7 +928,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				: `Call compact_context(${plan.suggestedCallArg}) before or alongside your next tool call.`;
 		return {
 			block: true,
-			reason: `[m] Context curation required: ${why}. Cache-optimal plan (${plan.regime}): ${action}${plan.landmarks ? ` Landmarks — ${plan.landmarks}` : ""}`,
+			reason: `[m] Context curation required: ${why}. Cache-optimal plan (${plan.regime}): ${action}${plan.landmarks ? ` Landmarks — ${plan.landmarks}` : ""}${escalation ? " " + escalation : ""}`,
 		};
 	});
 
@@ -957,6 +982,8 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		if (editCheck.applied) {
 			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
 			recordSuccessfulCuration(m.meta.turn);
+			const ratioAfter = getContextFillRatio(m.meta);
+			lastGateRecovery = ratioAfter !== null ? { turn: m.meta.turn, ratioAfter } : null;
 		}
 		m.syncWithSourceMessages(event.messages);
 		m.flushNotes();
@@ -1029,6 +1056,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			turnsOverSoftBudget,
 			landmarks: plan?.landmarks,
 			suggestedCallArg: plan?.suggestedCallArg,
+			escalationNote: overSoft ? (buildGateEscalationNote(lastGateRecovery, manager.meta.turn) ?? undefined) : undefined,
 		});
 		// Below-gate opportunistic nudge: bulky outputs are cheap to fold even under budget
 		// (cached tokens still cost 0.1x); offer the planner's batch from >=7.5% of window.

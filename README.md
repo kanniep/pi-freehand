@@ -143,7 +143,7 @@ The bench also prints the **top cache-bust calls** (uncached > 8k under `actual`
 npm install && npm run check   # typecheck + full test suite
 ```
 
-Below-gate coaching: staged folds that fail the break-even law (R* > 15 turns, Yang et al. Eq. 2) are accepted but annotated with a `[m] advisory` pointing at the cheaper sawtooth alternative; from >=7.5% of window the meter appends an opportunistic `[m]` note when >=12k tokens of bulky outputs can fold cheaply (cached tokens still cost 0.1x each).
+Below-gate coaching: staged folds that fail the break-even law (R* > 15 turns, Yang et al. Eq. 2) are accepted but annotated with a `[m] advisory` pointing at the cheaper sawtooth alternative; from >=7.5% of window the meter appends an opportunistic `[m]` note when >=12k tokens of bulky outputs can fold cheaply (cached tokens still cost 0.1x each). Gate escalation: when a gate recovery left context >=12% and re-crossed within 6 turns, the CURATE GATE / OVER 15% nudge appends an `[m] escalation` demanding the full suggested sawtooth span instead of another minimal shave (gate-hugging re-crossing folds each bust suffix cache).
 
 Tests cover the two-regime planner (Regime 1 vs Regime 2 selection, anti-early-head-nibble dominance, AgentFold rollup), the `[m]` meter, auto-snapping, `compact_context` (single/batch/in-place/shrink-guard/overlap), lossless `recall`, and the 3-turn grace + 20% ceiling gate (including recall-only bypass prevention and the anti-deadlock escape).
 

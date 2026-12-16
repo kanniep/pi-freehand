@@ -676,3 +676,47 @@ describe("break-even advisory & opportunistic nudge", () => {
 		assert.ok(nag !== null && nag.includes("CURATE GATE will force"));
 	});
 });
+
+describe("restart survival", () => {
+	it("session_start reason 'startup' loads persisted state instead of resetting (process-restart regression)", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pfmem-restart-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = join(root, "agent-dir");
+
+		try {
+			// Session A: build history and apply one fold.
+			const hA = createMockHarness(root, "restart-session");
+			await hA.emit("session_start", { type: "session_start", reason: "startup" });
+			const msgs: AgentMessage[] = [
+				{ role: "user", content: "Milestone 1", timestamp: 1000 },
+				makeAssistantCall("c1", "cargo test", 1100),
+				makeToolRes("c1", "T".repeat(20_000), 1200),
+				{ role: "user", content: "Milestone 2", timestamp: 1300 },
+			];
+			await hA.emit("context", { type: "context", messages: msgs });
+			const compactToolA = hA.tools.get("compact_context")!;
+			const staged = await compactToolA.execute("tc_r", { replaces: [0, 2], summary: "m1 done" }, undefined, undefined, hA.ctx);
+			assert.ok(!staged.isError, JSON.stringify(staged));
+			const aTurn: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "folded" }],
+				timestamp: 2000,
+				stopReason: "end_turn",
+				usage: { input: 20_000, output: 100 },
+			} as unknown as AssistantMessage;
+			await hA.emit("turn_end", { type: "turn_end", message: aTurn, toolResults: [makeToolRes("c_r", "ok", 2100)] });
+
+			// Session B: fresh extension instance (simulated process restart), same session id.
+			const hB = createMockHarness(root, "restart-session");
+			hB.notifications.length = 0;
+			await hB.emit("session_start", { type: "session_start", reason: "startup" });
+			await hB.commands.get("transcript")!.handler("", hB.ctx);
+			const status = hB.notifications.map((n) => n.message).join("\n");
+			assert.ok(status.includes("edits: 1"), "persisted edits must survive a startup reload: " + status);
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});

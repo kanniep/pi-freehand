@@ -941,7 +941,14 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", (event, ctx) => {
 		manager = null;
 		resetGateState();
-		ensureManager(ctx, event.reason === "resume" || event.reason === "reload");
+		// Always attempt the persisted-state load: a fresh process continuing a session
+		// fires reason "startup" (not "resume"/"reload"), and skipping the disk load there
+		// silently wiped folded transcripts and re-materialized the full raw history
+		// (observed live: a folded ~8k-token state reset to 764k raw on restart, locking
+		// the gate at 73% and paying a full uncached re-read). loadExistingState returns
+		// false for genuinely new sessions (no state.json), so resetFromMessages remains
+		// the correct fallback there.
+		ensureManager(ctx, true);
 	});
 
 	pi.on("session_shutdown", () => {

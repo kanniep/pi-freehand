@@ -90,13 +90,23 @@ function createMockHarness(cwd: string, sessionId: string): MockHarness {
 }
 
 describe("formatMeterWithFill", () => {
-	it("inserts the fill percentage after the ctx/window segment", () => {
+	it("inserts the fill percentage without flag below 18%", () => {
 		const meta = createInitialMeta(1_050_000);
 		meta.turn = 6;
 		meta.lastContextTokens = 131_000;
 		meta.contextWindow = 1_050_000;
 		const line = formatMeterWithFill(meta);
-		assert.ok(line.includes("ctx 131k/1.05M 12%"), line);
+		assert.ok(line.includes("ctx 131k/1.05M 12% "), line);
+		assert.ok(!line.includes("12%!"), line);
+	});
+
+	it("flags fill at or above the 18% diminishing-return knee", () => {
+		const meta = createInitialMeta(1_050_000);
+		meta.turn = 9;
+		meta.lastContextTokens = 210_000;
+		meta.contextWindow = 1_050_000;
+		const line = formatMeterWithFill(meta);
+		assert.ok(line.includes("ctx 210k/1.05M 20%!"), line);
 	});
 
 	it("leaves the meter unchanged when the context window is unknown", () => {

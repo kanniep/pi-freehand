@@ -44,34 +44,34 @@ function getSessionDir(sessionId: string): string {
 	return join(getAgentDir(), "freehand-memory", "sessions", safe);
 }
 
+const DIMINISHING_RETURN_RATIO = 0.18;
+
 /**
- * Model-facing prompt section (~55 tokens). Injected via systemPromptOptions.sections:
- * Pi diffs sections and appends only the changed one, so the normal Pi prompt,
- * tool declarations, and cache prefix stay intact.
- *
- * Per the FreeHand paper (arXiv:2612.02442), the section describes the mechanism
- * only — no rules on when to prune. The per-turn [m] meter is the decision lever;
- * models scale curation naturally with task horizon.
+ * Compact model-facing prompt section (~90 tokens), grounded in Microsoft FreeHand's
+ * prompt.md (ownership + why + protocol + meter) plus the ~18% diminishing-return
+ * knee (target <=20% of window). Injected via systemPromptOptions.sections so Pi
+ * diffs only this section and keeps the normal prompt and cache prefix intact.
  */
 export function buildTranscriptSection(transcriptPath: string): string {
 	return [
-		`Editable context log (JSONL, one JSON object with integer "id" per line): ${transcriptPath}`,
-		'Append {"replaces":[start,end],"role":"user","content":"..."} to replace or prune earlier entries without rewriting the file (omit "content" to drop; for one toolResult [id,id], omit "role" to keep pairing). Edits apply next turn.',
+		"Context is yours to manage: removing or condensing stale entries reduces overhead and keeps quality sharp (diminishing returns start ~18% of window; aim <=20%).",
+		`Editable context log (JSONL, integer "id" per line): ${transcriptPath}`,
+		'Append {"replaces":[start,end],"role":"user","content":"..."} to replace or prune earlier entries (omit "content" to drop; for one toolResult [id,id], omit "role" to keep pairing). Edits apply next turn.',
+		"Each turn appends a [m] meter (turn, ctx/win %, cache r/w/u, totals, cost, time; ! marks >=18%).",
 	].join("\n");
 }
 
 /**
- * Meter line with an explicit window-fill percentage: "[m] t6 ctx 131k/1.05M 12% (...)".
- * Pure information, no rule — but on very large context windows the fill ratio is
- * the signal that drives curation (FreeHand paper, arXiv:2612.02442: models prune
- * at subtask boundaries once the meter shows pressure; a raw ctx/win pair on a
- * 1M window reads as negligible and long-horizon sessions never prune).
+ * Meter line with window-fill percentage and a 1-char "!" marker at >=18% fill:
+ * "[m] t6 ctx 131k/1.05M 12% (...)" below 18%, "[m] t9 ctx 210k/1.05M 20%! (...)" at/above.
  */
 export function formatMeterWithFill(meta: FreehandMeta): string {
 	const base = formatStatusLine(meta);
-	const pct = formatFillPercent(getContextFillRatio(meta));
+	const ratio = getContextFillRatio(meta);
+	const pct = formatFillPercent(ratio);
 	if (!pct) return base;
-	return base.replace(/^(.*?ctx [~\d.kM]+\/[\d.kM]+)/, "$1 " + pct);
+	const flag = ratio !== null && ratio >= DIMINISHING_RETURN_RATIO ? "!" : "";
+	return base.replace(/^(.*?ctx [~\d.kM]+\/[\d.kM]+)/, "$1 " + pct + flag);
 }
 
 export default function freehandMemoryExtension(pi: ExtensionAPI): void {

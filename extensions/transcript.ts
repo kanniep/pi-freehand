@@ -77,10 +77,30 @@ export interface SnappedSpan {
 	snappedEnd: number;
 }
 
+export interface CompactionPatchInput {
+	start: number;
+	end: number;
+	summary?: string;
+}
+
 export interface StageCompactionResult {
 	requestedRange: [number, number];
 	appliedRange: [number, number];
 	inPlaceToolTrim: boolean;
+	entriesBefore: number;
+	entriesAfter: number;
+	charsBefore: number;
+	charsAfter: number;
+}
+
+export interface StageCompactionBatchResult {
+	edits: Array<{
+		requestedRange: [number, number];
+		appliedRange: [number, number];
+		inPlaceToolTrim: boolean;
+		charsBefore: number;
+		charsAfter: number;
+	}>;
 	entriesBefore: number;
 	entriesAfter: number;
 	charsBefore: number;
@@ -865,66 +885,117 @@ export class TranscriptManager {
 	}
 
 	/**
-	 * Validate, auto-snap to atomic tool-turn boundaries, check shrink budget, and
-	 * append a patch record to transcript.jsonl for adoption at turn end.
+	 * Validate one or more non-overlapping surgical compaction edits, auto-snap each
+	 * to atomic tool-turn boundaries, check shrink budget, verify combined tool pairing,
+	 * and atomically append the patch records to transcript.jsonl for next-turn adoption.
 	 */
-	public stageCompactionPatch(
-		input: { start: number; end: number; summary?: string },
+	public stageCompactionPatches(
+		inputs: CompactionPatchInput[],
 		activeModel?: Model<any>,
-	): StageCompactionResult {
+	): StageCompactionBatchResult {
+		if (inputs.length === 0) {
+			throw new Error("compact_context requires replaces or a non-empty edits array");
+		}
 		const currentRecords = existsSync(this.transcriptPath)
 			? this.parseBuffer(readFileSync(this.transcriptPath))
 			: [...this.records];
 		const active = this.materialize(currentRecords, activeModel);
-		const trimmed = input.summary?.trim();
-		const hasSummary = Boolean(trimmed && trimmed.length > 0);
 
-		const singleIdx = input.start === input.end ? active.findIndex((e) => e.id === input.start) : -1;
-		const inPlaceToolTrim = singleIdx >= 0 && active[singleIdx]!.record.role === "toolResult" && hasSummary;
+		const resolved = inputs.map((input) => {
+			const trimmed = input.summary?.trim();
+			const hasSummary = Boolean(trimmed && trimmed.length > 0);
+			const singleIdx = input.start === input.end ? active.findIndex((e) => e.id === input.start) : -1;
+			const inPlaceToolTrim = singleIdx >= 0 && active[singleIdx]!.record.role === "toolResult" && hasSummary;
+			const span = resolveSnappedSpan(active, input.start, input.end, { preserveExact: inPlaceToolTrim });
+			if (!span) {
+				throw new Error(`replaces [${input.start},${input.end}] matched no active entries`);
+			}
+			const replacedEntries = active.slice(span.firstIdx, span.lastIdx + 1);
+			const charsBefore = measureTextAndImages(replacedEntries.map((e) => e.message)).chars;
+			const charsAfter = hasSummary
+				? measureTextAndImages([{ role: "user", content: trimmed!, timestamp: 0 }]).chars
+				: 0;
+			if (hasSummary && charsAfter > charsBefore && charsAfter - charsBefore > 200) {
+				throw new Error(
+					`compaction [${input.start},${input.end}] grew replaced span (${charsBefore} -> ${charsAfter} chars); pass a shorter summary or widen [start, end]`,
+				);
+			}
+			return { input, trimmed, hasSummary, inPlaceToolTrim, span, charsBefore, charsAfter };
+		});
 
-		const span = resolveSnappedSpan(active, input.start, input.end, { preserveExact: inPlaceToolTrim });
-		if (!span) {
-			throw new Error(`replaces [${input.start},${input.end}] matched no active entries`);
+		const sortedAsc = [...resolved].sort((a, b) => a.span.firstIdx - b.span.firstIdx);
+		for (let i = 1; i < sortedAsc.length; i++) {
+			const prev = sortedAsc[i - 1]!;
+			const curr = sortedAsc[i]!;
+			if (prev.span.lastIdx >= curr.span.firstIdx) {
+				throw new Error(
+					`overlapping edit spans [${prev.span.snappedStart}..${prev.span.snappedEnd}] and [${curr.span.snappedStart}..${curr.span.snappedEnd}]; merge them into one edit`,
+				);
+			}
 		}
 
-		const replacedEntries = active.slice(span.firstIdx, span.lastIdx + 1);
-		const charsBefore = measureTextAndImages(replacedEntries.map((e) => e.message)).chars;
-		const charsAfter = hasSummary ? measureTextAndImages([{ role: "user", content: trimmed!, timestamp: 0 }]).chars : 0;
-		if (hasSummary && charsAfter > charsBefore && charsAfter - charsBefore > 200) {
-			throw new Error(
-				`compaction grew replaced span (${charsBefore} -> ${charsAfter} chars); pass a shorter summary or widen [start, end]`,
-			);
-		}
-
-		const nextId = Math.max(
+		// Apply back-to-front so earlier active entry indices/IDs are undisturbed by later patches.
+		let nextId = Math.max(
 			this.meta.nextEntryId,
 			currentRecords.reduce((a, r) => Math.max(a, r.id), -1) + 1,
 		);
-		const patchObj: Record<string, unknown> = {
-			replaces: [span.snappedStart, span.snappedEnd],
-		};
-		if (hasSummary) {
-			if (!inPlaceToolTrim) patchObj.role = "user";
-			patchObj.content = trimmed;
+		const patchObjects: Array<Record<string, unknown>> = [];
+		const candidatePatches: TranscriptLogRecord[] = [];
+		for (const item of [...sortedAsc].reverse()) {
+			const patchObj: Record<string, unknown> = {
+				replaces: [item.span.snappedStart, item.span.snappedEnd],
+			};
+			if (item.hasSummary) {
+				if (!item.inPlaceToolTrim) patchObj.role = "user";
+				patchObj.content = item.trimmed;
+			}
+			patchObjects.push(patchObj);
+			candidatePatches.push(parseRawObject(patchObj, nextId++));
 		}
 
-		const candidatePatch = parseRawObject(patchObj, nextId);
-		const afterActive = this.materialize([...currentRecords, candidatePatch], activeModel, true);
+		const afterActive = this.materialize([...currentRecords, ...candidatePatches], activeModel, true);
 		const pairingErr = validateToolPairing(afterActive);
 		if (pairingErr) throw new Error(pairingErr);
 
-		const line = `${JSON.stringify(patchObj)}\n`;
-		if (existsSync(this.transcriptPath)) appendFileSync(this.transcriptPath, line, "utf8");
-		else writeFileSync(this.transcriptPath, line, "utf8");
+		const payload = `${patchObjects.map((p) => JSON.stringify(p)).join("\n")}\n`;
+		if (existsSync(this.transcriptPath)) appendFileSync(this.transcriptPath, payload, "utf8");
+		else writeFileSync(this.transcriptPath, payload, "utf8");
+
+		const totalBefore = sortedAsc.reduce((s, x) => s + x.charsBefore, 0);
+		const totalAfter = sortedAsc.reduce((s, x) => s + x.charsAfter, 0);
 
 		return {
-			requestedRange: [input.start, input.end],
-			appliedRange: [span.snappedStart, span.snappedEnd],
-			inPlaceToolTrim,
+			edits: sortedAsc.map((x) => ({
+				requestedRange: [x.input.start, x.input.end],
+				appliedRange: [x.span.snappedStart, x.span.snappedEnd],
+				inPlaceToolTrim: x.inPlaceToolTrim,
+				charsBefore: x.charsBefore,
+				charsAfter: x.charsAfter,
+			})),
 			entriesBefore: active.length,
 			entriesAfter: afterActive.length,
-			charsBefore,
-			charsAfter,
+			charsBefore: totalBefore,
+			charsAfter: totalAfter,
+		};
+	}
+
+	/**
+	 * Single-span wrapper over stageCompactionPatches.
+	 */
+	public stageCompactionPatch(
+		input: CompactionPatchInput,
+		activeModel?: Model<any>,
+	): StageCompactionResult {
+		const res = this.stageCompactionPatches([input], activeModel);
+		const only = res.edits[0]!;
+		return {
+			requestedRange: only.requestedRange,
+			appliedRange: only.appliedRange,
+			inPlaceToolTrim: only.inPlaceToolTrim,
+			entriesBefore: res.entriesBefore,
+			entriesAfter: res.entriesAfter,
+			charsBefore: res.charsBefore,
+			charsAfter: res.charsAfter,
 		};
 	}
 

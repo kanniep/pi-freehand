@@ -1,11 +1,11 @@
 /**
  * Lifecycle & unit tests for pi-freehand-memory:
  * - Prompt-section injection (no prompt swap)
- * - Budget-denominated [m] meter (#first..last IDs, 15% soft budget, >=25% hard gate, 0-turn hint)
+ * - Incremental surgical curation planner (bulky outputs + single subtask spans, cached-prefix preservation, ~25-30k tail protection)
+ * - Budget-denominated [m] meter (15% soft budget, 3-turn countdown, 20% ceiling)
  * - Auto-snapping [start, end] across toolCall/toolResult boundaries & multi-round prefix compactions
- * - Native compact_context tool (range compaction, in-place toolResult trim, shrink guard)
- * - >=25% tool_call hard gate (blocks non-compacting calls, allows codemode prepend + sub-calls,
- *   post-edit grace cooldown, and 2-turn anti-deadlock escape hatch)
+ * - Native compact_context tool (single replaces, batch edits:[...], overlap check, in-place toolResult trim, shrink guard)
+ * - Post-15% 3-turn grace gate & >=20% ceiling gate (allows codemode prepend + sub-calls, grace cooldown, 2-turn escape hatch)
  * - Edit adoption via context/turn_end hooks and revert-on-error
  */
 
@@ -19,6 +19,7 @@ import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil
 import freehandMemoryExtension, {
 	buildCompactionLandmarks,
 	formatMeterWithFill,
+	planSurgicalCuration,
 } from "../extensions/index.ts";
 import { createInitialMeta } from "../extensions/meter.ts";
 import { TranscriptManager } from "../extensions/transcript.ts";
@@ -131,7 +132,7 @@ function makeToolRes(callId: string, text: string, ts = 2100): ToolResultMessage
 	};
 }
 
-describe("formatMeterWithFill & landmarks", () => {
+describe("formatMeterWithFill & surgical curation planner", () => {
 	it("denominates against 15% working budget without flag below 15%", () => {
 		const meta = createInitialMeta(1_050_000);
 		meta.turn = 6;
@@ -142,32 +143,41 @@ describe("formatMeterWithFill & landmarks", () => {
 		assert.ok(!line.includes("!"), line);
 	});
 
-	it("flags soft budget at 15-25% (!) and hard gate at >=25% (!!) with 0-turn codemode prepend hint", () => {
+	it("counts down 3 grace turns past 15% (!) and activates CURATE GATE on turn 3 or >=20% (!!)", () => {
 		const meta = createInitialMeta(1_000_000);
 		meta.turn = 9;
 		meta.lastContextTokens = 160_000;
 		meta.contextWindow = 1_000_000;
 
-		const soft = formatMeterWithFill(meta, {
+		const t1 = formatMeterWithFill(meta, {
 			idSpan: [0, 120],
 			nudge: true,
-			suggestedSpan: [0, 112],
-			landmarks: 'turns: #0 "Build kctl-rs" | big: #44(38kc) | safe end <=#112',
+			turnsOverSoftBudget: 1,
+			suggestedCallArg: '{replaces:[44, 44], summary:"..."}',
+			landmarks: 'outputs: #44(~10k) | subtasks: [#12..#58 ~28k "actresses"] | keep tail >=#96',
 		});
-		assert.ok(soft.includes("ctx 160k/150k-bud (16% of 1M; gate 25%)!"), soft);
-		assert.ok(soft.includes('OVER 15% budget'), soft);
-		assert.ok(soft.includes('prepend await tools.compact_context({replaces:[0, 112], summary:"..."})'), soft);
+		assert.ok(t1.includes("ctx 160k/150k-bud (16% of 1M; curate in 2t)!"), t1);
+		assert.ok(t1.includes("OVER 15% (shave ~40k -> ~12%; gate in 2t)"), t1);
+		assert.ok(t1.includes('prepend await tools.compact_context({replaces:[44, 44], summary:"..."})'), t1);
 
-		meta.lastContextTokens = 565_000;
-		const hard = formatMeterWithFill(meta, {
-			idSpan: [0, 580],
+		const t3 = formatMeterWithFill(meta, {
+			idSpan: [0, 124],
 			nudge: true,
-			suggestedSpan: [0, 526],
-			landmarks: 'turns: #0 "Build kctl-rs" | safe end <=#526',
+			turnsOverSoftBudget: 3,
+			suggestedCallArg: '{replaces:[12, 58], summary:"..."}',
 		});
-		assert.ok(hard.includes("ctx 565k/150k-bud (56% of 1M; GATE >=25%)!!"), hard);
-		assert.ok(hard.includes("HARD GATE >=25%"), hard);
-		assert.ok(hard.includes("NON-COMPACTING CALLS BLOCKED"), hard);
+		assert.ok(t3.includes("ctx 160k/150k-bud (16% of 1M; CURATE GATE)!!"), t3);
+		assert.ok(t3.includes("do NOT wipe [0..end]"), t3);
+		assert.ok(t3.includes("NON-CURATING CALLS PAUSED"), t3);
+
+		meta.lastContextTokens = 215_000;
+		const ceiling = formatMeterWithFill(meta, {
+			idSpan: [0, 130],
+			nudge: true,
+			turnsOverSoftBudget: 1,
+			suggestedCallArg: '{replaces:[12, 58], summary:"..."}',
+		});
+		assert.ok(ceiling.includes("CURATE GATE)!!"), ceiling);
 	});
 
 	it("omits inline nudge below 15% even when nudge is true", () => {
@@ -175,29 +185,47 @@ describe("formatMeterWithFill & landmarks", () => {
 		meta.turn = 3;
 		meta.lastContextTokens = 100_000;
 		meta.contextWindow = 1_050_000;
-		const line = formatMeterWithFill(meta, { nudge: true, landmarks: 'turns: #0 "hi"' });
+		const line = formatMeterWithFill(meta, { nudge: true, landmarks: "outputs: #2(~3k)" });
 		assert.ok(!line.includes("compact_context"), line);
 	});
 
-	it("builds turn anchors, big tool outputs, and turn-safe tail cutoff", () => {
-		const root = mkdtempSync(join(tmpdir(), "pfmem-lm-"));
+	it("skips already-condensed #0 summary prefix, surfaces surgical outputs + single subtask spans, and protects recent tail", () => {
+		const root = mkdtempSync(join(tmpdir(), "pfmem-plan-"));
 		try {
 			const mgr = new TranscriptManager({ sessionDir: join(root, "s"), cwd: root });
 			const msgs: AgentMessage[] = [
-				{ role: "user", content: "Build kctl-rs milestone 1", timestamp: 1000 },
-				makeAssistantCall("c1", "cargo build", 1100),
-				makeToolRes("c1", "B".repeat(12_000), 1200),
-				{ role: "user", content: "Proceed to milestone 2", timestamp: 1300 },
+				// #0: already-condensed summary prefix (must NOT be re-wiped!)
+				{ role: "user", content: "[Condensed prior m1-m3] Built core workspace and passing CLI skeleton.", timestamp: 900 },
+				// #1..#5: completed subtask A (~7k tok)
+				{ role: "user", content: "Implement spawn_load observability milestone", timestamp: 1000 },
+				makeAssistantCall("ca1", "cargo build", 1100),
+				makeToolRes("ca1", "A".repeat(16_000), 1200), // #3 bulky output
+				makeAssistantCall("ca2", "cargo test", 1300),
+				makeToolRes("ca2", "B".repeat(12_000), 1400), // #5 bulky output
+				// #6..#8: completed subtask B (~4k tok)
+				{ role: "user", content: "Wire git status subcommand", timestamp: 1500 },
+				makeAssistantCall("cb1", "cargo test git", 1600),
+				makeToolRes("cb1", "G".repeat(16_000), 1700),
+				// #9..#17: recent active working tail (kept untouched)
+				{ role: "user", content: "Active work on helm diff", timestamp: 2000 },
 			];
-			for (let i = 0; i < 5; i++) {
-				msgs.push(makeAssistantCall(`ct_${i}`, "cargo test", 2000 + i * 20));
-				msgs.push(makeToolRes(`ct_${i}`, "ok", 2010 + i * 20));
+			for (let i = 0; i < 4; i++) {
+				msgs.push(makeAssistantCall(`ct_${i}`, "cargo check", 2100 + i * 20));
+				msgs.push(makeToolRes(`ct_${i}`, "T".repeat(4_000), 2110 + i * 20));
 			}
 			mgr.appendMessages(msgs);
-			const lm = buildCompactionLandmarks(mgr.getActiveEntries());
-			assert.ok(lm.includes('#0 "Build kctl-rs milestone'), lm);
-			assert.ok(lm.includes("#2(12kc)"), lm);
-			assert.ok(lm.includes("safe end <=#"), lm);
+			const entries = mgr.getActiveEntries();
+			const plan = planSurgicalCuration(entries, 10_000);
+			const lm = buildCompactionLandmarks(entries);
+
+			assert.ok(plan.outputs.some((o) => o.id === 3), JSON.stringify(plan));
+			assert.ok(plan.subtasks.length >= 1, JSON.stringify(plan));
+			// Subtask candidates must start at #1 (preserving #0 cached summary!), never [0..end].
+			assert.equal(plan.subtasks[0]!.startId, 1);
+			assert.ok(!plan.suggestedCallArg.includes("[0,"), plan.suggestedCallArg);
+			assert.ok(lm.includes("outputs: #3("), lm);
+			assert.ok(lm.includes("subtasks: [#1.."), lm);
+			assert.ok(lm.includes("keep tail >=#"), lm);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
@@ -227,10 +255,10 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 			assert.equal(res, undefined);
 			assert.ok(typeof options.sections.transcript === "string");
 			assert.ok(options.sections.transcript.includes("compact_context"));
-			assert.ok(options.sections.transcript.includes("25%"));
+			assert.ok(options.sections.transcript.includes("do NOT wipe [0..end]"));
 			assert.ok(options.sections.transcript.includes("transcript.jsonl"));
 
-			const match = /append\): ([^\s]+transcript\.jsonl)/.exec(options.sections.transcript);
+			const match = /line\): ([^\s]+transcript\.jsonl)/.exec(options.sections.transcript);
 			assert.ok(match);
 			assert.ok(existsSync(match[1]!));
 		} finally {
@@ -245,26 +273,24 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 		try {
 			const mgr = new TranscriptManager({ sessionDir: join(root, "s"), cwd: root });
 			mgr.appendMessages([
-				{ role: "user", content: "Goal: build kctl-rs", timestamp: 1000 }, // id 0
-				makeAssistantCall("c_465", "cargo test", 2000), // id 1
-				makeToolRes("c_465", "X".repeat(8_000), 2100), // id 2 (toolResult!)
-				makeAssistantCall("c_467", "git commit", 3000), // id 3 (toolCall!)
-				makeToolRes("c_467", "committed", 3100), // id 4
-				{ role: "user", content: "Next task", timestamp: 4000 }, // id 5
+				{ role: "user", content: "Goal: build kctl-rs", timestamp: 1000 },
+				makeAssistantCall("c_465", "cargo test", 2000),
+				makeToolRes("c_465", "X".repeat(8_000), 2100),
+				makeAssistantCall("c_467", "git commit", 3000),
+				makeToolRes("c_467", "committed", 3100),
+				{ role: "user", content: "Next task", timestamp: 4000 },
 			]);
 			mgr.markAccepted();
 
-			// Round 1: slice [0, 3] — ending on assistant toolCall(c_467) snaps to [0, 4] and creates summary id=6 at active[0].
 			mgr.stageCompactionPatch({ start: 0, end: 3, summary: "[Condensed m1-m4]" });
 			const res1 = mgr.detectAndApplyEdits();
 			assert.equal(res1.changed, true);
 			assert.equal(mgr.getActiveEntries()[0]!.id, 6);
 			assert.equal(mgr.getActiveEntries()[1]!.id, 5);
 
-			// Round 2: active IDs are now [6, 5, 7, 8] (non-monotonic!). Both [6, 5] and [0, 5] work cleanly.
 			mgr.appendMessages([
-				makeAssistantCall("c_468", "cargo clippy", 5000), // id 7
-				makeToolRes("c_468", "Y".repeat(4_000), 5100), // id 8
+				makeAssistantCall("c_468", "cargo clippy", 5000),
+				makeToolRes("c_468", "Y".repeat(4_000), 5100),
 			]);
 			const staged2 = mgr.stageCompactionPatch({ start: 6, end: 5, summary: "[Condensed m1-m5]" });
 			assert.deepEqual(staged2.appliedRange, [6, 5]);
@@ -276,7 +302,7 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 		}
 	});
 
-	it("executes compact_context tool: auto-snaps ranges, trims single toolResult in-place, and enforces shrink guard", async () => {
+	it("executes compact_context tool: single, batch edits:[...], overlap rejection, in-place toolResult trim, and shrink guard", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pfmem-tool-"));
 		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 		process.env.PI_CODING_AGENT_DIR = join(root, "agent-dir");
@@ -292,20 +318,38 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 				makeToolRes("c1", "L".repeat(6_000), 1200), // 2
 				makeAssistantCall("c2", "cargo clippy", 1300), // 3
 				makeToolRes("c2", "W".repeat(5_000), 1400), // 4
+				{ role: "user", content: "Recent work", timestamp: 1500 }, // 5
 			];
 			await h.emit("context", { type: "context", messages: msgs });
 
-			// 1) In-place single toolResult trim [4, 4] preserves toolCallId pairing with #3.
-			const trimRes = await compactTool.execute("tc_trim", { replaces: [4, 4], summary: "clippy: 0 warnings" }, undefined, undefined, h.ctx);
-			assert.ok(!trimRes.isError, JSON.stringify(trimRes));
-			assert.ok(trimRes.content[0].text.includes("[4..4]"));
+			// Overlapping batch edits are rejected cleanly.
+			const overlapRes = await compactTool.execute(
+				"tc_ov",
+				{ edits: [{ replaces: [0, 2], summary: "s1" }, { replaces: [1, 4], summary: "s2" }] },
+				undefined,
+				undefined,
+				h.ctx,
+			);
+			assert.equal(overlapRes.isError, true);
+			assert.ok(overlapRes.content[0].text.includes("overlapping edit spans"), overlapRes.content[0].text);
 
-			// 2) Range compaction starting on toolResult #2 auto-snaps to [1..2].
-			const snapRes = await compactTool.execute("tc_snap", { replaces: [2, 2], summary: undefined }, undefined, undefined, h.ctx);
-			assert.ok(!snapRes.isError, JSON.stringify(snapRes));
-			assert.ok(snapRes.content[0].text.includes("[1..2] (auto-snapped from [2..2])"), snapRes.content[0].text);
+			// Batch surgical call: fold subtask [0, 2] (with auto-snap test on [2,2]) + trim bulky toolResult [4, 4] in-place.
+			const batchRes = await compactTool.execute(
+				"tc_batch",
+				{
+					edits: [
+						{ replaces: [2, 2], summary: undefined },
+						{ replaces: [4, 4], summary: "clippy: 0 warnings" },
+					],
+				},
+				undefined,
+				undefined,
+				h.ctx,
+			);
+			assert.ok(!batchRes.isError, JSON.stringify(batchRes));
+			assert.ok(batchRes.content[0].text.includes("[1..2] (auto-snapped from [2..2]), [4..4]"), batchRes.content[0].text);
 
-			// 3) Shrink guard rejects a summary that bloats a small span by >200 chars.
+			// Shrink guard rejects a summary that bloats a small span by >200 chars.
 			const bloatRes = await compactTool.execute(
 				"tc_bloat",
 				{ replaces: [0, 0], summary: "BLOATED ".repeat(80) },
@@ -316,23 +360,20 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 			assert.equal(bloatRes.isError, true);
 			assert.ok(bloatRes.content[0].text.includes("grew replaced span"));
 
-			// Turn end adopts both staged compactions cleanly and stamps #first..last on [m].
 			const aTurn: AssistantMessage = {
 				role: "assistant",
-				content: [{ type: "text", text: "compacted" }],
+				content: [{ type: "text", text: "curated" }],
 				timestamp: 2000,
 				stopReason: "end_turn",
-				usage: { input: 50_000, output: 100 },
+				usage: { input: 24_000, output: 100 },
 			} as unknown as AssistantMessage;
 			const trTurn = makeToolRes("c_cm", "done", 2100);
 			await h.emit("turn_end", { type: "turn_end", message: aTurn, toolResults: [trTurn] });
 
 			const ctxNext = await h.emit("context", { type: "context", messages: [...msgs, aTurn, trTurn] });
 			assert.ok(h.entries.some((e) => e.customType === "freehand-memory-edit"));
-			assert.equal(ctxNext.messages.length, 5);
-			const trimmedTr = ctxNext.messages[2] as ToolResultMessage;
-			assert.equal(trimmedTr.role, "toolResult");
-			assert.equal(trimmedTr.toolCallId, "c2");
+			const trimmedTr = ctxNext.messages.find((m: AgentMessage) => m.role === "toolResult" && (m as ToolResultMessage).toolCallId === "c2") as ToolResultMessage | undefined;
+			assert.ok(trimmedTr);
 		} finally {
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
@@ -340,42 +381,63 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 		}
 	});
 
-	it("enforces >=25% hard tool_call gate while allowing codemode prepend, sub-calls, grace turns, and anti-deadlock escape", async () => {
+	it("allows 2 grace turns at 16% (>=15%) then enforces surgical curation on turn 3, and gates immediately at >=20%", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pfmem-gate-"));
 		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 		process.env.PI_CODING_AGENT_DIR = join(root, "agent-dir");
 
 		try {
-			const h = createMockHarness(root, "gate-session"); // contextWindow = 200_000 -> 25% = 50_000
+			const h = createMockHarness(root, "gate-session"); // contextWindow = 200_000 -> 15% = 30k, 20% = 40k
 			await h.emit("session_start", { type: "session_start", reason: "startup" });
 
 			const msgs: AgentMessage[] = [
-				{ role: "user", content: "Build full Rust CLI", timestamp: 1000 },
+				{ role: "user", content: "Milestone 1", timestamp: 1000 },
 				makeAssistantCall("c1", "cargo test", 1100),
 				makeToolRes("c1", "T".repeat(10_000), 1200),
+				{ role: "user", content: "Milestone 2", timestamp: 1250 },
 				makeAssistantCall("c2", "cargo clippy", 1300),
 				makeToolRes("c2", "C".repeat(10_000), 1400),
 			];
 			await h.emit("context", { type: "context", messages: msgs });
 
-			// Record a turn at 60k / 200k = 30% (>= 25% hard gate!).
-			const a1 = makeAssistantCall("c3", "echo ok", 2000);
-			(a1 as any).usage = { input: 60_000, output: 200, cacheRead: 0, cacheWrite: 0 };
-			const tr1 = makeToolRes("c3", "ok", 2100);
-			await h.emit("turn_end", { type: "turn_end", message: a1, toolResults: [tr1] });
+			const a16 = makeAssistantCall("c3", "echo ok", 2000);
+			(a16 as any).usage = { input: 32_000, output: 200, cacheRead: 0, cacheWrite: 0 }; // 16% (>=15%, <20%)
+			const tr16 = makeToolRes("c3", "ok", 2100);
 
-			// 1) Non-compacting codemode call is BLOCKED on turn 1 (consecutiveBlockedTurns = 1).
+			// Turn 1 over 15% (turnsOverSoftBudget = 1): normal tool calls are ALLOWED during grace.
+			await h.emit("turn_end", { type: "turn_end", message: a16, toolResults: [tr16] });
+			const g1 = await h.emit("tool_call", {
+				type: "tool_call",
+				toolName: "codemode",
+				toolCallId: "cm_g1",
+				input: { code: 'return await tools.read({ path: "Cargo.toml" });' },
+			});
+			assert.equal(g1, undefined);
+
+			// Turn 2 over 15% (turnsOverSoftBudget = 2): still ALLOWED (last grace turn).
+			await h.emit("turn_end", { type: "turn_end", message: a16, toolResults: [tr16] });
+			const g2 = await h.emit("tool_call", {
+				type: "tool_call",
+				toolName: "codemode",
+				toolCallId: "cm_g2",
+				input: { code: 'return await tools.read({ path: "Cargo.toml" });' },
+			});
+			assert.equal(g2, undefined);
+
+			// Turn 3 over 15% without curating (turnsOverSoftBudget = 3): BLOCKED with surgical targets!
+			await h.emit("turn_end", { type: "turn_end", message: a16, toolResults: [tr16] });
 			const b1 = await h.emit("tool_call", {
 				type: "tool_call",
 				toolName: "codemode",
-				toolCallId: "cm_1",
+				toolCallId: "cm_b1",
 				input: { code: 'return await tools.read({ path: "Cargo.toml" });' },
 			});
 			assert.equal(b1?.block, true);
-			assert.ok(b1.reason.includes("Context hard gate"), b1.reason);
+			assert.ok(b1.reason.includes("Incremental curation required"), b1.reason);
+			assert.ok(b1.reason.includes("do NOT wipe [0..end]"), b1.reason);
 			assert.ok(b1.reason.includes("tools.compact_context"), b1.reason);
 
-			// Sub-calls inside an admitted codemode script (parentToolCallId set) are NEVER blocked.
+			// Sub-calls inside an admitted codemode script (parentToolCallId set) & ask_user_question are NEVER blocked.
 			const sub = await h.emit("tool_call", {
 				type: "tool_call",
 				toolName: "read",
@@ -384,8 +446,6 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 				input: { path: "Cargo.toml" },
 			});
 			assert.equal(sub, undefined);
-
-			// ask_user_question is NEVER blocked.
 			const ask = await h.emit("tool_call", {
 				type: "tool_call",
 				toolName: "ask_user_question",
@@ -394,17 +454,20 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 			});
 			assert.equal(ask, undefined);
 
-			// Codemode call that prepends compact_context IS ALLOWED.
+			// Codemode call prepending compact_context IS ALLOWED.
 			const okCm = await h.emit("tool_call", {
 				type: "tool_call",
 				toolName: "codemode",
 				toolCallId: "cm_ok",
-				input: { code: 'await tools.compact_context({ replaces: [0, 2], summary: "m1 done" }); return await tools.read({ path: "Cargo.toml" });' },
+				input: { code: 'await tools.compact_context({ replaces: [2, 2], summary: "tests ok" }); return await tools.read({ path: "Cargo.toml" });' },
 			});
 			assert.equal(okCm, undefined);
 
-			// Advance turn without compacting so consecutiveBlockedTurns hits 2, then verify escape hatch on turn 3.
-			await h.emit("turn_end", { type: "turn_end", message: a1, toolResults: [tr1] });
+			// Verify anti-deadlock escape after 2 consecutive blocked turns, and immediate ceiling block at >=20% (45k / 200k).
+			const a22 = makeAssistantCall("c4", "echo big", 3000);
+			(a22 as any).usage = { input: 45_000, output: 200, cacheRead: 0, cacheWrite: 0 };
+			const tr22 = makeToolRes("c4", "ok", 3100);
+			await h.emit("turn_end", { type: "turn_end", message: a22, toolResults: [tr22] });
 			const b2 = await h.emit("tool_call", {
 				type: "tool_call",
 				toolName: "read",
@@ -413,8 +476,7 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 			});
 			assert.equal(b2?.block, true);
 
-			await h.emit("turn_end", { type: "turn_end", message: a1, toolResults: [tr1] });
-			// 3rd turn after 2 consecutive blocked turns gets anti-deadlock escape pass!
+			await h.emit("turn_end", { type: "turn_end", message: a22, toolResults: [tr22] });
 			const escaped = await h.emit("tool_call", {
 				type: "tool_call",
 				toolName: "read",
@@ -423,18 +485,10 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 			});
 			assert.equal(escaped, undefined);
 
-			// Next turn re-arms the gate; executing compact_context grants post-edit grace turns.
-			await h.emit("turn_end", { type: "turn_end", message: a1, toolResults: [tr1] });
-			const b4 = await h.emit("tool_call", {
-				type: "tool_call",
-				toolName: "read",
-				toolCallId: "r_4",
-				input: { path: "src/main.rs" },
-			});
-			assert.equal(b4?.block, true);
-
+			// Executing compact_context resets turnsOverSoftBudget and grants post-edit grace.
+			await h.emit("turn_end", { type: "turn_end", message: a22, toolResults: [tr22] });
 			const compactTool = h.tools.get("compact_context")!;
-			const staged = await compactTool.execute("tc_c", { replaces: [1, 2], summary: "tests green" }, undefined, undefined, h.ctx);
+			const staged = await compactTool.execute("tc_c", { replaces: [2, 2], summary: "tests green" }, undefined, undefined, h.ctx);
 			assert.ok(!staged.isError);
 			const afterGrace = await h.emit("tool_call", {
 				type: "tool_call",
@@ -467,7 +521,7 @@ describe("pi-freehand-memory extension lifecycle & compact_context", () => {
 				systemPrompt: "default pi prompt",
 				systemPromptOptions: options,
 			});
-			const transcriptPath = /append\): ([^\s]+transcript\.jsonl)/.exec(options.sections.transcript)![1]!;
+			const transcriptPath = /line\): ([^\s]+transcript\.jsonl)/.exec(options.sections.transcript)![1]!;
 
 			const u1: UserMessage = { role: "user", content: "Fix tests", timestamp: 1000 };
 			await h.emit("context", { type: "context", messages: [u1] });

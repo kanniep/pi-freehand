@@ -314,6 +314,17 @@ export function resolveSnappedSpan(
 				lastIdx = i;
 			}
 		}
+		if (exactStart >= 0) {
+			firstIdx = firstIdx === -1 ? exactStart : Math.min(firstIdx, exactStart);
+			lastIdx = Math.max(lastIdx, exactStart);
+		} else if (lo === 0 && active.length > 0 && lastIdx >= 0) {
+			// If #0 was replaced earlier by a higher-ID summary sitting at active[0], [0, end] still starts at index 0.
+			firstIdx = 0;
+		}
+		if (exactEnd >= 0) {
+			firstIdx = firstIdx === -1 ? exactEnd : Math.min(firstIdx, exactEnd);
+			lastIdx = Math.max(lastIdx, exactEnd);
+		}
 	}
 	if (firstIdx === -1 || lastIdx === -1) return null;
 
@@ -529,10 +540,10 @@ function parseRawObject(raw: unknown, fallbackId: number): TranscriptLogRecord {
 		let end: number;
 		if (validNum(rep)) {
 			start = end = rep;
-		} else if (Array.isArray(rep) && rep.length === 2 && validNum(rep[0]) && validNum(rep[1]) && rep[1] >= rep[0]) {
+		} else if (Array.isArray(rep) && rep.length === 2 && validNum(rep[0]) && validNum(rep[1])) {
 			[start, end] = rep;
 		} else {
-			throw new Error("replaces must be [start, end] with 0 <= start <= end");
+			throw new Error("replaces must be [start, end] of non-negative integer entry IDs");
 		}
 
 		const replacements: MessageFields[] = [];

@@ -5,7 +5,9 @@
  * - Append-only editable transcript.jsonl + auto-snapped tool-pair boundaries.
  * - Native `compact_context` tool (1-step compaction in codemode or direct calls)
  *   with CLM shrink-guard validation, backed by the same transcript.jsonl log.
- * - Zero-turn entry IDs (#first..last) in [m] + boundary landmarks at >=18% fill.
+ * - Budget-denominated [m] meter (18% soft working budget) + every-turn 0-turn
+ *   codemode prepend hint above 18% + hard `tool_call` gate at >=25% with
+ *   anti-deadlock grace bypasses.
  * - Revert-to-last-good when the provider rejects an edited transcript.
  */
 
@@ -31,9 +33,10 @@ import { type ActiveEntry, TranscriptManager } from "./transcript.ts";
 const EDIT_ENTRY_TYPE = "freehand-memory-edit";
 const REVERT_ENTRY_TYPE = "freehand-memory-revert";
 
-const DIMINISHING_RETURN_RATIO = 0.18;
-const NUDGE_TURN_INTERVAL = 5;
-const NUDGE_RATIO_DELTA = 0.05;
+export const SOFT_BUDGET_RATIO = 0.18;
+export const HARD_GATE_RATIO = 0.25;
+const POST_EDIT_GRACE_TURNS = 2;
+const MAX_CONSECUTIVE_BLOCKED_TURNS = 2;
 
 function getBranchMessages(ctx: ExtensionContext): AgentMessage[] {
 	try {
@@ -53,7 +56,13 @@ function entryTextPreview(entry: ActiveEntry): { text: string; chars: number } {
 	if (typeof raw === "string") return { text: raw, chars: raw.length };
 	if (Array.isArray(raw)) {
 		const joined = raw
-			.map((b) => (typeof b === "string" ? b : b && typeof b === "object" && "text" in b && typeof (b as { text?: unknown }).text === "string" ? (b as { text: string }).text : ""))
+			.map((b) =>
+				typeof b === "string"
+					? b
+					: b && typeof b === "object" && "text" in b && typeof (b as { text?: unknown }).text === "string"
+						? (b as { text: string }).text
+						: "",
+			)
 			.filter(Boolean)
 			.join(" ");
 		return { text: joined, chars: JSON.stringify(raw).length };
@@ -63,8 +72,23 @@ function entryTextPreview(entry: ActiveEntry): { text: string; chars: number } {
 }
 
 /**
+ * Compute a turn-safe cutoff entry ID keeping ~last 6 entries untouched as working tail.
+ */
+export function computeSafeCutoffId(entries: ActiveEntry[]): number | null {
+	let cutIdx = entries.length > 8 ? entries.length - 7 : entries.length > 3 ? entries.length - 3 : -1;
+	while (cutIdx > 0 && entries[cutIdx]!.message.role === "toolResult") {
+		cutIdx -= 1;
+	}
+	if (cutIdx > 0 && entries[cutIdx]!.message.role === "assistant") {
+		const hasCall = (entries[cutIdx]!.message as AssistantMessage).content.some((b) => b.type === "toolCall");
+		if (hasCall) cutIdx -= 1;
+	}
+	return cutIdx >= 0 ? entries[cutIdx]!.id : null;
+}
+
+/**
  * Build a compact 1-line landmark map of active entries so the model can pick
- * [start, end] in zero inspection turns when >=18% fill triggers a review.
+ * [start, end] in zero inspection turns when >=18% fill triggers compaction.
  */
 export function buildCompactionLandmarks(entries: ActiveEntry[]): string {
 	if (entries.length === 0) return "";
@@ -96,16 +120,7 @@ export function buildCompactionLandmarks(entries: ActiveEntry[]): string {
 		.slice(0, 2)
 		.map((x) => `#${x.id}(${formatCompactTokens(x.chars)}c)`);
 
-	// Compute a turn-safe cutoff keeping ~last 6 entries untouched as working tail.
-	let cutIdx = entries.length > 8 ? entries.length - 7 : -1;
-	while (cutIdx > 0 && entries[cutIdx]!.message.role === "toolResult") {
-		cutIdx -= 1;
-	}
-	if (cutIdx > 0 && entries[cutIdx]!.message.role === "assistant") {
-		const hasCall = (entries[cutIdx]!.message as AssistantMessage).content.some((b) => b.type === "toolCall");
-		if (hasCall) cutIdx -= 1;
-	}
-	const safeEnd = cutIdx >= 0 ? entries[cutIdx]!.id : null;
+	const safeEnd = computeSafeCutoffId(entries);
 
 	const parts: string[] = [];
 	if (userAnchors.length > 0) parts.push(`turns: ${userAnchors.join(", ")}`);
@@ -115,13 +130,34 @@ export function buildCompactionLandmarks(entries: ActiveEntry[]): string {
 }
 
 /**
- * Compact model-facing prompt section (~85 tokens). Names `compact_context` as the
- * primary 1-step action and `transcript.jsonl` append as the file-level equivalent.
+ * Check whether a tool invocation performs context compaction (directly, inside codemode,
+ * via raw transcript.jsonl file operations, or user questionnaire).
+ */
+export function isCompactingToolCall(toolName: string, input: unknown): boolean {
+	if (toolName === "compact_context" || toolName === "ask_user_question") return true;
+	if (!input || typeof input !== "object") return false;
+	const rec = input as Record<string, unknown>;
+	if (toolName === "codemode" && typeof rec.code === "string") {
+		return /\bcompact_context\b/.test(rec.code) || rec.code.includes("transcript.jsonl");
+	}
+	if ((toolName === "bash" || toolName === "powershell") && typeof rec.command === "string") {
+		return rec.command.includes("transcript.jsonl");
+	}
+	if ((toolName === "write" || toolName === "edit") && typeof rec.path === "string") {
+		return rec.path.endsWith("transcript.jsonl");
+	}
+	return false;
+}
+
+/**
+ * Compact model-facing prompt section (~90 tokens). Denominates context against
+ * the 18% soft working budget, teaches the 0-extra-turn codemode prepend pattern,
+ * and documents the >=25% hard tool gate.
  */
 export function buildTranscriptSection(transcriptPath: string): string {
 	return [
-		"Context is yours to manage: condensing stale work reduces overhead and keeps reasoning sharp (diminishing returns start ~18% of window; keep <=20%).",
-		"When [m] flags ! (>=18%), at the next subtask boundary call compact_context({replaces:[start,end], summary}) to condense completed subtasks or trim bulky tool outputs ([id,id]). Boundaries auto-snap to keep toolCall/toolResult pairs valid.",
+		"Context budget: keep active context <=18% of window (shown in [m] as ctx X/Y-bud; hard gate at 25%).",
+		"When [m] flags ! (>=18%), compact completed subtask turns or bulky tool outputs ([id,id]) via compact_context({replaces:[start,end], summary}) — prepend await tools.compact_context(...) inside your next codemode script for 0 extra turns. At >=25% (!!), non-compacting tool calls are blocked until compact_context runs. Boundaries auto-snap to valid toolCall/toolResult pairs.",
 		`Backing log (JSONL, integer "id" per line, also editable via append): ${transcriptPath}`,
 	].join("\n");
 }
@@ -129,12 +165,14 @@ export function buildTranscriptSection(transcriptPath: string): string {
 export interface FormatMeterOptions {
 	idSpan?: [number, number] | null;
 	landmarks?: string;
+	suggestedSpan?: [number, number] | null;
 	nudge?: boolean;
 }
 
 /**
- * Meter line with active #first..last ID span, window-fill %, and "!" at >=18% fill.
- * When `nudge` is true at >=18%, appends a 1-line zero-turn landmark hint (0 tokens <18%).
+ * Meter line denominated against the 18% soft working budget (killing the /1M
+ * denominator illusion), with "!" at >=18% and "!!" at >=25% hard gate.
+ * When `nudge` is true at >=18%, appends a 1-line zero-turn prepend hint (0 tokens <18%).
  */
 export function formatMeterWithFill(meta: FreehandMeta, opts?: FormatMeterOptions | string): string {
 	const resolved: FormatMeterOptions =
@@ -145,54 +183,64 @@ export function formatMeterWithFill(meta: FreehandMeta, opts?: FormatMeterOption
 	}
 	const ratio = getContextFillRatio(meta);
 	const pct = formatFillPercent(ratio);
-	if (!pct) return line;
-	const over = ratio !== null && ratio >= DIMINISHING_RETURN_RATIO;
-	line = line.replace(/^(.*?ctx [~\d.kM]+\/[\d.kM]+)/, `$1 ${pct}${over ? "!" : ""}`);
-	if (!over || !resolved.nudge) return line;
+	if (!pct || !meta.contextWindow || meta.contextWindow <= 0) return line;
+
+	const overSoft = ratio !== null && ratio >= SOFT_BUDGET_RATIO;
+	const overHard = ratio !== null && ratio >= HARD_GATE_RATIO;
+	const budStr = formatCompactTokens(Math.round(meta.contextWindow * SOFT_BUDGET_RATIO));
+	const winStr = formatCompactTokens(meta.contextWindow);
+	const gateNote = overHard ? "; GATE >=25%" : overSoft ? "; gate 25%" : "";
+	const bang = overHard ? "!!" : overSoft ? "!" : "";
+
+	line = line.replace(
+		/ctx ([~\d.kM]+)\/[\d.kM]+/,
+		`ctx $1/${budStr}-bud (${pct} of ${winStr}${gateNote})${bang}`,
+	);
+
+	if (!overSoft || !resolved.nudge) return line;
+	const spanStr = resolved.suggestedSpan
+		? `[${resolved.suggestedSpan[0]}, ${resolved.suggestedSpan[1]}]`
+		: "[start, end]";
 	const suffix = resolved.landmarks ? ` (${resolved.landmarks})` : "";
-	return `${line}\n[m] >=18% ctx: at next subtask boundary call compact_context({replaces:[start,end], summary})${suffix}`;
+	if (overHard) {
+		return `${line}\n[m] HARD GATE >=25%${suffix}: NON-COMPACTING CALLS BLOCKED — prepend await tools.compact_context({replaces:${spanStr}, summary:"..."}) first`;
+	}
+	return `${line}\n[m] OVER 18% budget${suffix}: prepend await tools.compact_context({replaces:${spanStr}, summary:"..."}) in your next call (0 extra turns)`;
 }
 
 const CompactContextParams = Type.Object({
 	replaces: Type.Array(Type.Integer({ minimum: 0 }), {
 		minItems: 2,
 		maxItems: 2,
-		description: "Inclusive [startId, endId] entry ID span from [m] (#first..last or landmarks). Pass [id, id] to trim a single bulky toolResult.",
+		description:
+			"Inclusive [startId, endId] entry ID span from [m] (#first..last or landmarks). Pass [id, id] to trim a single bulky toolResult.",
 	}),
 	summary: Type.Optional(
 		Type.String({
-			description: "Concise handoff summary (decisions, changed files, verified results, next step) replacing the span. Omit to drop the span.",
+			description:
+				"Concise handoff summary (decisions, changed files, verified results, next step) replacing the span. Omit to drop the span.",
 		}),
 	),
 });
 
 export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 	let manager: TranscriptManager | null = null;
-	let lastNudgeTurn: number | null = null;
-	let lastNudgeRatio: number | null = null;
+	let stagedThisTurn = false;
+	let graceUntilTurn: number | null = null;
+	let consecutiveBlockedTurns = 0;
+	let lastBlockedTurn: number | null = null;
 
-	function resetNudge(): void {
-		lastNudgeTurn = null;
-		lastNudgeRatio = null;
+	function resetGateState(): void {
+		stagedThisTurn = false;
+		graceUntilTurn = null;
+		consecutiveBlockedTurns = 0;
+		lastBlockedTurn = null;
 	}
 
-	function shouldNudge(meta: FreehandMeta): boolean {
-		const ratio = getContextFillRatio(meta);
-		if (ratio === null || ratio < DIMINISHING_RETURN_RATIO) {
-			resetNudge();
-			return false;
-		}
-		if (
-			lastNudgeTurn === null ||
-			lastNudgeRatio === null ||
-			meta.turn - lastNudgeTurn >= NUDGE_TURN_INTERVAL ||
-			ratio - lastNudgeRatio >= NUDGE_RATIO_DELTA
-		) {
-			lastNudgeTurn = meta.turn;
-			lastNudgeRatio = ratio;
-			return true;
-		}
-		return false;
+	function grantPostEditGrace(currentTurn: number): void {
+		consecutiveBlockedTurns = 0;
+		lastBlockedTurn = null;
+		graceUntilTurn = currentTurn + POST_EDIT_GRACE_TURNS;
 	}
 
 	function ensureManager(ctx: ExtensionContext, loadFromDisk = false): TranscriptManager {
@@ -226,6 +274,8 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 			const end = params.replaces[1]!;
 			try {
 				const staged = m.stageCompactionPatch({ start, end, summary: params.summary }, ctx.model);
+				stagedThisTurn = true;
+				grantPostEditGrace(m.meta.turn);
 				const snappedNote =
 					staged.appliedRange[0] !== staged.requestedRange[0] || staged.appliedRange[1] !== staged.requestedRange[1]
 						? ` (auto-snapped from [${staged.requestedRange[0]}..${staged.requestedRange[1]}])`
@@ -254,22 +304,91 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 		},
 	});
 
+	// ---- Hard >=25% Context Budget Gate (top-level calls only; anti-deadlock safe) ------ //
+
+	pi.on("tool_call", (event, ctx) => {
+		// Never block sub-calls dispatched from inside an already-admitted codemode script.
+		if ((event as { parentToolCallId?: string }).parentToolCallId) return;
+
+		const m = ensureManager(ctx);
+		const ratio = getContextFillRatio(m.meta);
+		if (ratio === null || ratio < HARD_GATE_RATIO) {
+			consecutiveBlockedTurns = 0;
+			lastBlockedTurn = null;
+			return;
+		}
+
+		if (stagedThisTurn || (graceUntilTurn !== null && m.meta.turn < graceUntilTurn)) {
+			return;
+		}
+
+		if (isCompactingToolCall(event.toolName, event.input)) {
+			return;
+		}
+
+		// Also permit sibling parallel tool calls when the same assistant turn invokes compact_context.
+		const branch = getBranchMessages(ctx);
+		const lastMsg = branch[branch.length - 1];
+		if (lastMsg?.role === "assistant") {
+			const hasSiblingCompaction = (lastMsg as AssistantMessage).content.some(
+				(b) => b.type === "toolCall" && isCompactingToolCall(b.name, b.arguments),
+			);
+			if (hasSiblingCompaction) return;
+		}
+
+		// Escape hatch: if MAX_CONSECUTIVE_BLOCKED_TURNS separate turns were blocked without staging an edit,
+		// allow 1 turn through so a session can never deadlock.
+		if (lastBlockedTurn !== m.meta.turn && consecutiveBlockedTurns >= MAX_CONSECUTIVE_BLOCKED_TURNS) {
+			consecutiveBlockedTurns = 0;
+			lastBlockedTurn = null;
+			graceUntilTurn = m.meta.turn + 1;
+			return;
+		}
+
+		if (lastBlockedTurn !== m.meta.turn) {
+			consecutiveBlockedTurns += 1;
+			lastBlockedTurn = m.meta.turn;
+		}
+
+		const entries = m.getActiveEntries(ctx.model);
+		const landmarks = buildCompactionLandmarks(entries);
+		const safeEnd = computeSafeCutoffId(entries);
+		const spanStr =
+			safeEnd !== null && entries.length > 0
+				? `[${entries[0]!.id}, ${safeEnd}]`
+				: entries.length > 1
+					? `[${entries[0]!.id}, ${entries[entries.length - 2]!.id}]`
+					: "[0, 0]";
+		const ctxTok = m.meta.contextEstimate ?? m.meta.lastContextTokens;
+		const winTok = m.meta.contextWindow ?? 0;
+		const budTok = Math.round(winTok * SOFT_BUDGET_RATIO);
+		const pct = formatFillPercent(ratio) ?? ">=25%";
+		const action =
+			event.toolName === "codemode"
+				? `Prepend at the top of your codemode script (0 extra turns): await tools.compact_context({ replaces: ${spanStr}, summary: "<completed work, files/decisions, verified state, next step>" });`
+				: `Call compact_context({ replaces: ${spanStr}, summary: "<completed work, files/decisions, verified state, next step>" }) before or alongside your next tool call.`;
+		return {
+			block: true,
+			reason: `[m] Context hard gate: ${formatCompactTokens(ctxTok)} (${pct} of ${formatCompactTokens(winTok)}) exceeds the 25% ceiling (18% target budget = ${formatCompactTokens(budTok)}). ${action}${landmarks ? ` Landmarks — ${landmarks}` : ""}`,
+		};
+	});
+
 	// ---- Lifecycle ---------------------------------------------------------------------- //
 
 	pi.on("session_start", (event, ctx) => {
 		manager = null;
-		resetNudge();
+		resetGateState();
 		ensureManager(ctx, event.reason === "resume" || event.reason === "reload");
 	});
 
 	pi.on("session_shutdown", () => {
 		manager?.saveState();
 		manager = null;
-		resetNudge();
+		resetGateState();
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
-		resetNudge();
+		resetGateState();
 		ensureManager(ctx).resetFromMessages(getBranchMessages(ctx));
 	});
 
@@ -281,7 +400,7 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 	// Built-in compaction stays enabled as the overflow safety net; resync after it runs.
 	pi.on("session_compact", (_event, ctx) => {
 		if (!manager) return;
-		resetNudge();
+		resetGateState();
 		manager.resetFromMessages(getBranchMessages(ctx));
 		manager.queueNote("[m] compacted; transcript resynced");
 		manager.saveState();
@@ -302,7 +421,10 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 	pi.on("context", (event, ctx) => {
 		const m = ensureManager(ctx);
 		const editCheck = m.detectAndApplyEdits(ctx.model);
-		if (editCheck.applied) pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
+		if (editCheck.applied) {
+			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
+			grantPostEditGrace(m.meta.turn);
+		}
 		m.syncWithSourceMessages(event.messages);
 		m.flushNotes();
 		m.saveState();
@@ -310,6 +432,7 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("turn_end", (event, ctx) => {
+		stagedThisTurn = false;
 		if (!manager || event.message.role !== "assistant") return;
 		const assistant = event.message as AssistantMessage;
 
@@ -330,7 +453,10 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 
 		if (assistant.stopReason === "aborted") {
 			const editCheck = manager.detectAndApplyEdits(ctx.model);
-			if (editCheck.applied) pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
+			if (editCheck.applied) {
+				pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
+				grantPostEditGrace(manager.meta.turn);
+			}
 			manager.markSourceMessageSkipped(assistant);
 			for (const tr of event.toolResults) manager.markSourceMessageSkipped(tr);
 			manager.queueNote("[m] turn interrupted by user");
@@ -346,18 +472,23 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 		const editCheck = manager.detectAndApplyEdits(ctx.model);
 		if (editCheck.applied) {
 			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
-			resetNudge();
+			grantPostEditGrace(manager.meta.turn);
 		}
 
 		const activeBeforeTurn = manager.getActiveEntries(ctx.model);
 		const firstId = activeBeforeTurn[0]?.id ?? manager.meta.nextEntryId;
 		const lastId = manager.meta.nextEntryId + event.toolResults.length;
-		const nudge = shouldNudge(manager.meta);
+		const ratio = getContextFillRatio(manager.meta);
+		const nudge = ratio !== null && ratio >= SOFT_BUDGET_RATIO;
 		const landmarks = nudge ? buildCompactionLandmarks(activeBeforeTurn) : undefined;
+		const safeEnd = nudge ? computeSafeCutoffId(activeBeforeTurn) : null;
+		const suggestedSpan: [number, number] | null =
+			nudge && safeEnd !== null && activeBeforeTurn.length > 0 ? [activeBeforeTurn[0]!.id, safeEnd] : null;
 		const statusLine = formatMeterWithFill(manager.meta, {
 			idSpan: [firstId, lastId],
 			nudge,
 			landmarks,
+			suggestedSpan,
 		});
 		manager.appendTurn(assistant, event.toolResults, statusLine);
 
@@ -402,6 +533,7 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 					const res = m.detectAndApplyEdits(ctx.model);
 					if (res.applied) {
 						pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, res.applied);
+						grantPostEditGrace(m.meta.turn);
 						m.saveState();
 						ctx.ui.notify(`Applied edit (${res.applied.itemsBefore} → ${res.applied.itemsAfter} items).`, "info");
 					} else if (res.errorNote) {
@@ -424,6 +556,7 @@ export default function freehandMemoryExtension(pi: ExtensionAPI): void {
 					const m = manager ?? ensureManager(ctx);
 					const branch = getBranchMessages(ctx);
 					m.resetFromMessages(branch);
+					resetGateState();
 					ctx.ui.notify(`Reset transcript.jsonl (${branch.length} messages).`, "info");
 					return;
 				}

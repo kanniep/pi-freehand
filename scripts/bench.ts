@@ -42,10 +42,8 @@ const SYSTEM_PROMPT_TOKENS = 2_000;
 const THRESHOLD_TOKENS = 64_000;
 const SOFT_BUDGET_RATIO = 0.15;
 const PLANNER_SUMMARY_TOKENS = 400;
-/** Per-call uncached prompt overhead (system sections, tool schemas, trailers) beyond compact JSONL. */
-const PROMPT_OVERHEAD_TOKENS = Number(process.env.BENCH_OVERHEAD_TOK ?? "1000");
 
-type Policy = "full" | "actual" | "immediate" | "threshold" | "planner";
+type Policy = "full" | "actual" | "immediate" | "threshold" | "planner" | "eager";
 
 interface MsgRecord {
 	kind: "message";
@@ -121,7 +119,7 @@ export function fakeEntries(items: Item[]): ActiveEntry[] {
 		});
 }
 
-export function simulate(recs: Rec[], policy: Policy, windowTokens: number): SimResult {
+export function simulate(recs: Rec[], policy: Policy, windowTokens: number, overheadTokens = 0): SimResult {
 	const active: Item[] = [{ key: "sys", tokens: SYSTEM_PROMPT_TOKENS, role: "system", content: "" }];
 	let prev: string[] | null = null;
 	let pending: PatchRecord[] = [];
@@ -151,13 +149,8 @@ export function simulate(recs: Rec[], policy: Policy, windowTokens: number): Sim
 
 	const totalTokens = () => active.reduce((s, it) => s + it.tokens, 0);
 
-	const runPlanner = (): void => {
-		const budget = windowTokens * SOFT_BUDGET_RATIO;
-		const ctx = totalTokens();
-		if (ctx < budget) return;
-		const entries = fakeEntries(active);
-		const plan = planSurgicalCuration(entries, Math.max(4_000, ctx - windowTokens * 0.11));
-		// Backslash-free span parsing (transport-proof): find every 'replaces:[a, b]'.
+	// Backslash-free span parsing (transport-proof): find every 'replaces:[a, b]'.
+	const applyPlanSpans = (plan: { suggestedCallArg: string }): void => {
 		const spans: Array<[number, number]> = [];
 		let rest = plan.suggestedCallArg;
 		for (;;) {
@@ -179,6 +172,23 @@ export function simulate(recs: Rec[], policy: Policy, windowTokens: number): Sim
 		}
 	};
 
+	// planner: compact only at the 15% gate. eager: additionally fold bulky outputs
+	// opportunistically below the gate (>=7.5% of window, >=12k bulky tok — mirrors
+	// the extension's buildOpportunisticNote nudge).
+	const runPlanner = (eager: boolean): void => {
+		const budget = windowTokens * SOFT_BUDGET_RATIO;
+		const ctx = totalTokens();
+		const planFor = () => planSurgicalCuration(fakeEntries(active), Math.max(4_000, ctx - windowTokens * 0.11));
+		if (ctx >= budget) {
+			applyPlanSpans(planFor());
+			return;
+		}
+		if (!eager || ctx < budget * 0.5) return;
+		const plan = planFor();
+		const bulkyTotal = plan.outputs.reduce((s, o) => s + o.estTokens, 0);
+		if (bulkyTotal >= 12_000) applyPlanSpans(plan);
+	};
+
 	for (const rec of recs) {
 		if (rec.kind === "message") {
 			maxSeenId = Math.max(maxSeenId, rec.id);
@@ -195,7 +205,9 @@ export function simulate(recs: Rec[], policy: Policy, windowTokens: number): Sim
 					for (const p of pending) applyPatch(p);
 					pending = [];
 				} else if (policy === "planner") {
-					runPlanner();
+					runPlanner(false);
+				} else if (policy === "eager") {
+					runPlanner(true);
 				}
 				const keys = active.map((it) => it.key);
 				const sizes = new Map(keys.map((k, i) => [k, active[i]!.tokens]));
@@ -207,7 +219,7 @@ export function simulate(recs: Rec[], policy: Policy, windowTokens: number): Sim
 						cached += sz;
 					}
 				}
-				const prompt = totalTokens() + PROMPT_OVERHEAD_TOKENS;
+				const prompt = totalTokens() + overheadTokens;
 				const uncached = Math.max(0, prompt - cached);
 				aggCost += CACHE_READ_WEIGHT * cached + uncached;
 				uncachedTotal += uncached;
@@ -266,29 +278,45 @@ export function main(): void {
 	}
 
 	console.log("Cache model: cost = " + String(CACHE_READ_WEIGHT) + " * cached + 1.0 * uncached (per LLM call)\n");
-	const header = ["session", "calls", "full", "actual", "vs full", "planner", "vs full", "immediate", "threshold", "peak full/act", "simU/realU"];
+	const header = ["session", "calls", "full", "actual", "vs full", "planner", "vs full", "eager", "vs full", "immediate", "threshold", "peak full/act", "simU/realU"];
 	const rows: string[][] = [];
 	let totFull = 0;
 	let totActual = 0;
 	let totPlanner = 0;
+	let totEager = 0;
 	let totImmediate = 0;
 	let totThreshold = 0;
 	const expensiveBySession = new Map<string, ExpensiveCall[]>();
-	const residuals: Array<{ id: string; perCall: number }> = [];
+	const residuals: Array<{ id: string; perCall: number; overhead: number }> = [];
 
 	for (const s of sessions) {
-		const full = simulate(s.recs, "full", s.window);
-		const actual = simulate(s.recs, "actual", s.window);
-		const planner = simulate(s.recs, "planner", s.window);
-		const immediate = simulate(s.recs, "immediate", s.window);
-		const threshold = simulate(s.recs, "threshold", s.window);
+		// Per-session overhead calibration: real meter u minus the zero-overhead simulation,
+		// spread across calls (clamped >= 0). Cross-policy comparisons stay fair because the
+		// same calibrated overhead prices every policy. BENCH_OVERHEAD_TOK forces a flat value.
+		const flat = process.env.BENCH_OVERHEAD_TOK ? Number(process.env.BENCH_OVERHEAD_TOK) : null;
+		const base = simulate(s.recs, "actual", s.window, 0);
+		const overhead =
+			flat !== null && Number.isFinite(flat)
+				? flat
+				: Math.min(5_000, Math.max(0, Math.round((s.realU - base.uncachedTotal) / Math.max(1, base.calls))));
+		const full = simulate(s.recs, "full", s.window, overhead);
+		const actual = simulate(s.recs, "actual", s.window, overhead);
+		const planner = simulate(s.recs, "planner", s.window, overhead);
+		const eager = simulate(s.recs, "eager", s.window, overhead);
+		const immediate = simulate(s.recs, "immediate", s.window, overhead);
+		const threshold = simulate(s.recs, "threshold", s.window, overhead);
 		totFull += full.aggCost;
 		totActual += actual.aggCost;
 		totPlanner += planner.aggCost;
+		totEager += eager.aggCost;
 		totImmediate += immediate.aggCost;
 		totThreshold += threshold.aggCost;
 		if (actual.expensive.length > 0) expensiveBySession.set(s.id, actual.expensive);
-		residuals.push({ id: s.id, perCall: (s.realU - actual.uncachedTotal) / Math.max(1, actual.calls) });
+		residuals.push({
+			id: s.id,
+			perCall: (s.realU - actual.uncachedTotal) / Math.max(1, actual.calls),
+			overhead,
+		});
 		const pct = (x: number) => (full.aggCost > 0 ? String(Math.round(((x - full.aggCost) / full.aggCost) * 100)) + "%" : "-");
 		rows.push([
 			s.id.slice(0, 8),
@@ -298,6 +326,8 @@ export function main(): void {
 			pct(actual.aggCost),
 			(planner.aggCost / 1e6).toFixed(1) + "M",
 			pct(planner.aggCost),
+			(eager.aggCost / 1e6).toFixed(1) + "M",
+			pct(eager.aggCost),
 			(immediate.aggCost / 1e6).toFixed(1) + "M",
 			(threshold.aggCost / 1e6).toFixed(1) + "M",
 			Math.round(full.peak / 1000) + "k/" + Math.round(actual.peak / 1000) + "k",
@@ -313,14 +343,21 @@ export function main(): void {
 	console.log(
 		"\nTOTALS: full " + (totFull / 1e6).toFixed(1) + "M | actual " + (totActual / 1e6).toFixed(1) + "M (" + pctT(totActual) +
 		") | planner " + (totPlanner / 1e6).toFixed(1) + "M (" + pctT(totPlanner) +
+		") | eager " + (totEager / 1e6).toFixed(1) + "M (" + pctT(totEager) +
 		") | immediate " + (totImmediate / 1e6).toFixed(1) + "M (" + pctT(totImmediate) +
 		") | threshold " + (totThreshold / 1e6).toFixed(1) + "M (" + pctT(totThreshold) + ")",
 	);
-	console.log("(negative % = savings vs Full Context; token-equivalent cost units; planner summaries modeled at " + String(PLANNER_SUMMARY_TOKENS) + " tok; per-call prompt overhead " + String(PROMPT_OVERHEAD_TOKENS) + " tok via BENCH_OVERHEAD_TOK)");
+	console.log("(negative % = savings vs Full Context; token-equivalent cost units; planner summaries modeled at " + String(PLANNER_SUMMARY_TOKENS) + " tok)");
 
 	console.log(
-		"simU/realU residual per call (real - sim): " +
-			residuals.map((r) => r.id.slice(0, 8) + " " + (r.perCall >= 0 ? "+" : "") + Math.round(r.perCall) + "tok").join(", "),
+		"overhead/call (auto-calibrated from real meter u; BENCH_OVERHEAD_TOK to force) + simU/realU residual: " +
+			residuals
+				.map(
+					(r) =>
+						r.id.slice(0, 8) + " " + Math.round(r.overhead / 100) / 10 + "k [" +
+						(r.perCall >= 0 ? "+" : "") + Math.round(r.perCall) + "tok]",
+				)
+				.join(", "),
 	);
 
 	if (expensiveBySession.size > 0) {

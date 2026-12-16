@@ -129,12 +129,13 @@ bun run bench -- 01a27a5f  # one session
 - `full` — never compact (Full Context baseline)
 - `actual` — pi-sawtooth as it ran (patches applied at the next call after staging)
 - `planner` — the two-regime planner itself: at each call over the 15% budget, run `planSurgicalCuration` on the replayed history and apply its suggested fold. `planner` vs `actual` isolates model-timing deviation from planner quality.
+- `eager` — planner + below-gate opportunistic folds (>=7.5% of window, >=12k bulky tok — mirrors the extension's opportunistic nudge). `eager` vs `planner` quantifies below-gate compaction value.
 - `immediate` — each patch applied at earliest eligibility (Yang et al.'s cache-thrash risk)
 - `threshold` — pending patches applied only when context exceeds 64k tokens
 
 The bench also prints the **top cache-bust calls** (uncached > 8k under `actual`) — the exact turns where a fold broke a large cached prefix, i.e. the events worth investigating for improvement.
 
-`simU/realU` compares simulated uncached totals against the sum of real meter `u` values — the gap is real-prompt overhead (system prompt, tool schemas, trailers) beyond the compact JSONL estimates, so treat absolute numbers as relative units.
+`simU/realU` compares simulated uncached totals against the sum of real meter `u` values. Per-call prompt overhead (system sections, tool schemas, trailers) is auto-calibrated per session from that gap (clamped 0-5k tok/call; force a flat value with `BENCH_OVERHEAD_TOK`), so absolute numbers track reality while cross-policy comparisons stay fair — the same calibrated overhead prices every policy.
 
 ## Dev
 

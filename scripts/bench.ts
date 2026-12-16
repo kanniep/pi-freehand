@@ -1,5 +1,5 @@
 /**
- * sawtooth bench — CADOC-style fixed-history replay benchmark.
+ * sawtooth bench — CADOC-style fixed-history replay benchmark (bun).
  *
  * Replays each recorded session transcript through counterfactual compaction
  * policies on the identical message stream and computes aggregate input cost
@@ -8,19 +8,29 @@
  *   cost_per_call = 0.1 * cached_prefix_tokens + 1.0 * uncached_suffix_tokens
  *
  * Policies:
- *   full       — never compact (Full Context baseline)
- *   actual     — pi-sawtooth as it actually ran (patches applied at next call after staging)
- *   immediate  — apply each patch as soon as its replaced range is complete (earliest eligibility)
- *   threshold  — apply pending patches only when active context exceeds 64k tokens
+ *   full      — never compact (Full Context baseline)
+ *   actual    — pi-sawtooth as it actually ran (patches applied at next call after staging)
+ *   immediate — apply each patch as soon as its replaced range is complete (earliest eligibility)
+ *   threshold — apply pending patches only when active context exceeds 64k tokens
+ *   planner   — never trust the model's timing: at each call where context >= 15% budget,
+ *               run the actual two-regime planner (planSurgicalCuration) and apply its
+ *               suggested fold. Measures the planner itself, not model behavior.
  *
- *   npm run bench            # all sessions
- *   npm run bench -- <sid8>  # one session (first 8 chars of session id)
+ * Diagnostics:
+ *   - top expensive calls (actual policy): the calls with the largest uncached
+ *     rebuild — these are the cache-bust events worth investigating.
+ *   - simU/realU: simulator uncached total vs sum of real meter u.
+ *
+ *   bun scripts/bench.ts            # all sessions
+ *   bun scripts/bench.ts <sid8>     # one session
  */
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { METER_RE, parseTok } from "./report.ts";
+import { METER_RE, parseTok, readState } from "./report.ts";
+import { planSurgicalCuration } from "../extensions/index.ts";
+import type { ActiveEntry } from "../extensions/transcript.ts";
 
 const AGENT_DIR = join(homedir(), ".pi", "agent");
 const STORES = [
@@ -30,24 +40,27 @@ const STORES = [
 const CACHE_READ_WEIGHT = 0.1;
 const SYSTEM_PROMPT_TOKENS = 2_000;
 const THRESHOLD_TOKENS = 64_000;
+const SOFT_BUDGET_RATIO = 0.15;
+const PLANNER_SUMMARY_TOKENS = 400;
 
-type Policy = "full" | "actual" | "immediate" | "threshold";
+type Policy = "full" | "actual" | "immediate" | "threshold" | "planner";
 
 interface MsgRecord {
 	kind: "message";
 	id: number;
 	role: string;
 	tokens: number;
+	content: string;
 }
 interface PatchRecord {
 	kind: "patch";
 	id: number;
 	replaces: [number, number];
-	tokens: number; // summary size (0 = drop)
+	tokens: number;
 }
 type Rec = MsgRecord | PatchRecord;
 
-function parseTranscript(path: string): Rec[] {
+export function parseTranscript(path: string): Rec[] {
 	const recs: Rec[] = [];
 	for (const line of readFileSync(path, "utf8").split("\n")) {
 		if (!line.trim()) continue;
@@ -57,7 +70,8 @@ function parseTranscript(path: string): Rec[] {
 		} catch {
 			continue;
 		}
-		const tokens = Math.max(1, Math.round(JSON.stringify(obj.content ?? "").length / 4));
+		const content = JSON.stringify(obj.content ?? "");
+		const tokens = Math.max(1, Math.round(content.length / 4));
 		if (Array.isArray(obj.replaces) && obj.replaces.length === 2) {
 			recs.push({
 				kind: "patch",
@@ -66,10 +80,24 @@ function parseTranscript(path: string): Rec[] {
 				tokens: obj.content == null ? 0 : tokens,
 			});
 		} else if (typeof obj.id === "number" && typeof obj.role === "string") {
-			recs.push({ kind: "message", id: obj.id, role: obj.role, tokens });
+			recs.push({ kind: "message", id: obj.id, role: obj.role, tokens, content });
 		}
 	}
 	return recs;
+}
+
+export interface Item {
+	key: string;
+	tokens: number;
+	role: string;
+	content: string;
+}
+
+interface ExpensiveCall {
+	call: number;
+	uncached: number;
+	activeAfter: number;
+	note: string;
 }
 
 interface SimResult {
@@ -77,10 +105,22 @@ interface SimResult {
 	aggCost: number;
 	uncachedTotal: number;
 	peak: number;
+	expensive: ExpensiveCall[];
 }
 
-function simulate(recs: Rec[], policy: Policy): SimResult {
-	const active: Array<{ key: string; tokens: number }> = [{ key: "sys", tokens: SYSTEM_PROMPT_TOKENS }];
+/** Build ActiveEntry-shaped fakes so the real planner runs on replayed history. */
+export function fakeEntries(items: Item[]): ActiveEntry[] {
+	return items
+		.filter((it) => it.key.startsWith("m"))
+		.map((it) => {
+			const id = Number(it.key.slice(1));
+			const record = { kind: "message" as const, id, role: it.role, content: it.content };
+			return { id, message: { role: it.role } as never, record } as unknown as ActiveEntry;
+		});
+}
+
+export function simulate(recs: Rec[], policy: Policy, windowTokens: number): SimResult {
+	const active: Item[] = [{ key: "sys", tokens: SYSTEM_PROMPT_TOKENS, role: "system", content: "" }];
 	let prev: string[] | null = null;
 	let pending: PatchRecord[] = [];
 	let maxSeenId = 0;
@@ -88,8 +128,10 @@ function simulate(recs: Rec[], policy: Policy): SimResult {
 	let uncachedTotal = 0;
 	let peak = 0;
 	let calls = 0;
+	const expensive: ExpensiveCall[] = [];
+	let fakePatchId = 1;
 
-	const applyPatch = (p: PatchRecord): void => {
+	const applyPatch = (p: PatchRecord, summaryContent = "[Condensed] folded span"): void => {
 		const first = active.findIndex((it) => it.key === "m" + String(p.replaces[0]));
 		if (first === -1) return; // already folded by an earlier patch
 		const kept = active.filter((it) => {
@@ -99,13 +141,41 @@ function simulate(recs: Rec[], policy: Policy): SimResult {
 		});
 		if (p.tokens > 0) {
 			const insertAt = Math.min(first, kept.length);
-			kept.splice(insertAt, 0, { key: "p" + String(p.id), tokens: p.tokens });
+			kept.splice(insertAt, 0, { key: "p" + String(p.id), tokens: p.tokens, role: "user", content: summaryContent });
 		}
 		active.length = 0;
 		active.push(...kept);
 	};
 
 	const totalTokens = () => active.reduce((s, it) => s + it.tokens, 0);
+
+	const runPlanner = (): void => {
+		const budget = windowTokens * SOFT_BUDGET_RATIO;
+		const ctx = totalTokens();
+		if (ctx < budget) return;
+		const entries = fakeEntries(active);
+		const plan = planSurgicalCuration(entries, Math.max(4_000, ctx - windowTokens * 0.11));
+		// Backslash-free span parsing (transport-proof): find every 'replaces:[a, b]'.
+		const spans: Array<[number, number]> = [];
+		let rest = plan.suggestedCallArg;
+		for (;;) {
+			const i = rest.indexOf('replaces:[');
+			if (i === -1) break;
+			const j = rest.indexOf(']', i);
+			if (j === -1) break;
+			const pair = rest
+				.slice(i + 'replaces:['.length, j)
+				.split(',')
+				.map((x) => Number(x.trim()));
+			if (pair.length === 2 && Number.isFinite(pair[0]) && Number.isFinite(pair[1])) {
+				spans.push([pair[0]!, pair[1]!]);
+			}
+			rest = rest.slice(j + 1);
+		}
+		for (const [a, b] of spans) {
+			applyPatch({ kind: "patch", id: -fakePatchId++, replaces: [a, b], tokens: PLANNER_SUMMARY_TOKENS });
+		}
+	};
 
 	for (const rec of recs) {
 		if (rec.kind === "message") {
@@ -122,6 +192,8 @@ function simulate(recs: Rec[], policy: Policy): SimResult {
 				} else if (policy === "threshold" && totalTokens() > THRESHOLD_TOKENS) {
 					for (const p of pending) applyPatch(p);
 					pending = [];
+				} else if (policy === "planner") {
+					runPlanner();
 				}
 				const keys = active.map((it) => it.key);
 				const sizes = new Map(keys.map((k, i) => [k, active[i]!.tokens]));
@@ -138,16 +210,20 @@ function simulate(recs: Rec[], policy: Policy): SimResult {
 				aggCost += CACHE_READ_WEIGHT * cached + uncached;
 				uncachedTotal += uncached;
 				peak = Math.max(peak, prompt);
+				if (policy === "actual" && uncached > 8_000) {
+					expensive.push({ call: calls, uncached, activeAfter: prompt, note: "" });
+				}
 				prev = keys;
 				calls += 1;
 			} else {
-				active.push({ key: "m" + String(rec.id), tokens: rec.tokens });
+				active.push({ key: "m" + String(rec.id), tokens: rec.tokens, role: rec.role, content: rec.content });
 			}
 		} else {
 			pending.push(rec);
 		}
 	}
-	return { calls, aggCost, uncachedTotal, peak };
+	expensive.sort((a, b) => b.uncached - a.uncached);
+	return { calls, aggCost, uncachedTotal, peak, expensive: expensive.slice(0, 5) };
 }
 
 /** Real uncached-input total from decontaminated meter samples (for simulator sanity check). */
@@ -167,36 +243,48 @@ function realUncachedTotal(path: string): number {
 	return total;
 }
 
-function main(): void {
+export function main(): void {
 	const sidFilter = process.argv.slice(2).find((a) => !a.startsWith("--"));
-	const sessions: Array<{ id: string; recs: Rec[]; realU: number }> = [];
+	const sessions: Array<{ id: string; recs: Rec[]; realU: number; window: number }> = [];
 	for (const base of STORES) {
 		if (!existsSync(base)) continue;
 		for (const name of readdirSync(base)) {
 			if (sidFilter && !name.startsWith(sidFilter)) continue;
-			const path = join(base, name, "transcript.jsonl");
+			const dir = join(base, name);
+			const path = join(dir, "transcript.jsonl");
 			if (!existsSync(path)) continue;
-			sessions.push({ id: name, recs: parseTranscript(path), realU: realUncachedTotal(path) });
+			const st = readState(dir);
+			sessions.push({
+				id: name,
+				recs: parseTranscript(path),
+				realU: realUncachedTotal(path),
+				window: st.contextWindow ?? 1_000_000,
+			});
 		}
 	}
 
 	console.log("Cache model: cost = " + String(CACHE_READ_WEIGHT) + " * cached + 1.0 * uncached (per LLM call)\n");
-	const header = ["session", "calls", "full", "actual", "vs full", "immediate", "vs full", "threshold", "vs full", "peak full/act", "simU/realU"];
+	const header = ["session", "calls", "full", "actual", "vs full", "planner", "vs full", "immediate", "threshold", "peak full/act", "simU/realU"];
 	const rows: string[][] = [];
 	let totFull = 0;
 	let totActual = 0;
+	let totPlanner = 0;
 	let totImmediate = 0;
 	let totThreshold = 0;
+	const expensiveBySession = new Map<string, ExpensiveCall[]>();
 
 	for (const s of sessions) {
-		const full = simulate(s.recs, "full");
-		const actual = simulate(s.recs, "actual");
-		const immediate = simulate(s.recs, "immediate");
-		const threshold = simulate(s.recs, "threshold");
+		const full = simulate(s.recs, "full", s.window);
+		const actual = simulate(s.recs, "actual", s.window);
+		const planner = simulate(s.recs, "planner", s.window);
+		const immediate = simulate(s.recs, "immediate", s.window);
+		const threshold = simulate(s.recs, "threshold", s.window);
 		totFull += full.aggCost;
 		totActual += actual.aggCost;
+		totPlanner += planner.aggCost;
 		totImmediate += immediate.aggCost;
 		totThreshold += threshold.aggCost;
+		if (actual.expensive.length > 0) expensiveBySession.set(s.id, actual.expensive);
 		const pct = (x: number) => (full.aggCost > 0 ? String(Math.round(((x - full.aggCost) / full.aggCost) * 100)) + "%" : "-");
 		rows.push([
 			s.id.slice(0, 8),
@@ -204,10 +292,10 @@ function main(): void {
 			(full.aggCost / 1e6).toFixed(1) + "M",
 			(actual.aggCost / 1e6).toFixed(1) + "M",
 			pct(actual.aggCost),
+			(planner.aggCost / 1e6).toFixed(1) + "M",
+			pct(planner.aggCost),
 			(immediate.aggCost / 1e6).toFixed(1) + "M",
-			pct(immediate.aggCost),
 			(threshold.aggCost / 1e6).toFixed(1) + "M",
-			pct(threshold.aggCost),
 			Math.round(full.peak / 1000) + "k/" + Math.round(actual.peak / 1000) + "k",
 			(actual.uncachedTotal / 1e6).toFixed(1) + "M/" + (s.realU / 1e6).toFixed(1) + "M",
 		]);
@@ -217,14 +305,24 @@ function main(): void {
 	console.log(line(header));
 	console.log(widths.map((w) => "-".repeat(w)).join("-|-"));
 	for (const r of rows) console.log(line(r));
-	const pctT = (x: number) => String(Math.round(((x - totFull) / totFull) * 100)) + "%";
+	const pctT = (x: number) => (totFull > 0 ? String(Math.round(((x - totFull) / totFull) * 100)) + "%" : "-");
 	console.log(
 		"\nTOTALS: full " + (totFull / 1e6).toFixed(1) + "M | actual " + (totActual / 1e6).toFixed(1) + "M (" + pctT(totActual) +
+		") | planner " + (totPlanner / 1e6).toFixed(1) + "M (" + pctT(totPlanner) +
 		") | immediate " + (totImmediate / 1e6).toFixed(1) + "M (" + pctT(totImmediate) +
 		") | threshold " + (totThreshold / 1e6).toFixed(1) + "M (" + pctT(totThreshold) + ")",
 	);
-	console.log("(negative % = savings vs Full Context; token-equivalent cost units)");
-	console.log("(simU/realU: simulator uncached total vs sum of meter u; deviation shows real-prompt overhead beyond compact JSONL estimates)");
+	console.log("(negative % = savings vs Full Context; token-equivalent cost units; planner summaries modeled at " + String(PLANNER_SUMMARY_TOKENS) + " tok)");
+
+	if (expensiveBySession.size > 0) {
+		console.log("\nTop cache-bust calls (actual policy, uncached > 8k):");
+		for (const [sid, calls] of expensiveBySession) {
+			console.log("  " + sid.slice(0, 8) + ":");
+			for (const c of calls) {
+				console.log("    call #" + String(c.call) + ": u=" + Math.round(c.uncached / 1000) + "k, ctx after=" + Math.round(c.activeAfter / 1000) + "k");
+			}
+		}
+	}
 }
 
-main();
+if (process.argv[1] && process.argv[1].endsWith("bench.ts")) main();

@@ -89,7 +89,7 @@ interface SessionReport {
 	anomalies: string[];
 }
 
-function readState(dir: string): Partial<StateMeta> {
+export function readState(dir: string): Partial<StateMeta> {
 	const statePath = join(dir, ".state", "state.json");
 	if (!existsSync(statePath)) return {};
 	try {

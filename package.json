@@ -34,8 +34,8 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/*.test.ts\"",
     "check": "npm run typecheck && npm test",
-    "report": "node scripts/report.ts",
-    "bench": "node scripts/bench.ts"
+    "report": "bun scripts/report.ts",
+    "bench": "bun scripts/bench.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",

@@ -17,3 +17,6 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+      - uses: oven-sh/setup-bun@v2
+      - run: bun scripts/report.ts   # smoke: scripts must run on empty stores
+      - run: bun scripts/bench.ts

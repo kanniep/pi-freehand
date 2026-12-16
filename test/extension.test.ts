@@ -107,11 +107,11 @@ describe("formatMeterWithFill", () => {
 		meta.contextWindow = 1_050_000;
 		const plain = formatMeterWithFill(meta);
 		assert.ok(plain.includes("ctx 210k/1.05M 20%!"), plain);
-		assert.ok(!plain.includes("prune stale ranges"), plain);
+		assert.ok(!plain.includes("via bash"), plain);
 
 		const nudged = formatMeterWithFill(meta, "/tmp/session/transcript.jsonl");
 		assert.ok(nudged.includes("ctx 210k/1.05M 20%!"), nudged);
-		assert.ok(nudged.includes("prune stale ranges in /tmp/session/transcript.jsonl"), nudged);
+		assert.ok(nudged.includes('to /tmp/session/transcript.jsonl via bash'), nudged);
 	});
 
 	it("omits inline nudge below 18% even when nudgePath is passed", () => {
@@ -120,7 +120,7 @@ describe("formatMeterWithFill", () => {
 		meta.lastContextTokens = 100_000;
 		meta.contextWindow = 1_050_000;
 		const line = formatMeterWithFill(meta, "/tmp/session/transcript.jsonl");
-		assert.ok(!line.includes("prune stale ranges"), line);
+		assert.ok(!line.includes("via bash"), line);
 	});
 
 	it("leaves the meter unchanged when the context window is unknown", () => {

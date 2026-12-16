@@ -76,7 +76,7 @@ export function formatMeterWithFill(meta: FreehandMeta, nudgePath?: string): str
 	const over = ratio !== null && ratio >= DIMINISHING_RETURN_RATIO;
 	const line = base.replace(/^(.*?ctx [~\d.kM]+\/[\d.kM]+)/, "$1 " + pct + (over ? "!" : ""));
 	if (!over || !nudgePath) return line;
-	return `${line}\n[m] >=18% ctx: prune stale ranges in ${nudgePath} via {"replaces":[start,end],"role":"user","content":"..."}`;
+	return `${line}\n[m] >=18% ctx: append {"replaces":[start,end],"role":"user","content":"..."} to ${nudgePath} via bash`;
 }
 
 export default function freehandMemoryExtension(pi: ExtensionAPI): void {

@@ -112,7 +112,7 @@ async function runLiveBlockArm(block: Block, arm: ArmName, orderIdx: number, opt
 	mkdirSync(sessionStore, { recursive: true });
 	const armExt = def.extensionRelPath ? join(opts.rootDir, def.extensionRelPath) : null;
 	const sid = (block.blockId + "-" + arm).replace(/[^A-Za-z0-9._-]/g, "-");
-	const args = ["-ne", "-nc", "-ns", "-np", "--no-themes", "--no-mcp", "-a",
+	const args = ["-ne", "-nc", "-ns", "-np", "-p", "--no-themes", "--no-mcp", "-a",
 		"-e", "builtin:codemode",
 		"--mode", "json", "--model", opts.model, "--thinking", opts.thinking, "--session-dir", sessionStore];
 	if (armExt) args.push("-e", armExt);
@@ -124,6 +124,7 @@ async function runLiveBlockArm(block: Block, arm: ArmName, orderIdx: number, opt
 	const splitter = createJsonlSplitter();
 	let stderr = "";
 	const child = spawn(opts.piBin, args, { cwd: taskDir, env: { ...process.env, ...(opts.summaryRatio != null ? { PI_AB_SUMMARY_RATIO: String(opts.summaryRatio) } : {}) } });
+	child.stdin?.end();
 	const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* noop */ } }, opts.timeoutSec * 1000);
 	child.stdout.on("data", (chunk: Buffer) => {
 		for (const line of splitter.push(chunk)) {

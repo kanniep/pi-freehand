@@ -4,7 +4,7 @@
 
 A working-memory layer that lets the model watch and edit its own append-only transcript, pruning and folding context to stay under a 15% soft budget while **respecting prefix-cache geometry** so every compaction is a net cost *win*, not a cache-busting loss.
 
-Hard fork of [xiyanzhou/pi-freehand](https://github.com/xiyanzhou/pi-freehand) (MIT), renamed `pi-freehand-memory` → `pi-sawtooth` after the core was rewritten around prefix-cache economics.
+Independent project — no longer tracks any upstream. Originally derived from [xiyanzhou/pi-freehand](https://github.com/xiyanzhou/pi-freehand) (MIT), renamed `pi-freehand-memory` → `pi-sawtooth` after the core was rewritten around prefix-cache economics. Upstream is referenced for attribution only.
 
 ---
 

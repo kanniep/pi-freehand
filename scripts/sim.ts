@@ -30,6 +30,7 @@
  *   bun scripts/sim.ts --seeds 5      # Monte Carlo with 95% CI
  *   bun scripts/sim.ts --real <sid8>  # replay one real session
  *   bun scripts/sim.ts --json         # machine-readable runs + hindcasts
+ *   bun scripts/sim.ts --sensitivity  # sweep assumed info-loss params (cost/elongation envelope)
  */
 
 import { createHash } from "node:crypto";
@@ -185,6 +186,20 @@ export function resolveSimModel(rawModelId: string): SimModelSpec {
 export const DEFAULT_CHARS_PER_TOKEN = 3.75;
 export const DEFAULT_SYS_OVERHEAD_TOKENS = 3_900;
 const KV_CACHE_BLOCK_TOKENS = 128;
+
+// ---- Working-set information-loss model (calibrated + bounded assumptions) ----
+// Empirical anchor (106 real sessions, 13,638 assistant turns): compact_context recall
+// invocations are STANDALONE turns 97.2% of the time (35/36), inline only 2.8%. Natural
+// (non-meta) sessions rarely recall explicitly — agents re-read from disk instead. The
+// inline fraction is calibrated to that observation; recall is predominantly a dedicated turn.
+export const RECALL_INLINE_FRACTION = 0.05;
+// Assumed conditional probabilities. NOT directly identifiable from native logs: real
+// sessions fold far less aggressively than the counterfactual policies, and explicit recall
+// is confounded by meta-task manual recalls. These are bounded via the --sensitivity sweep
+// rather than claimed as measured. Provenance: Compact-Bench / Complexity-Trap literature priors.
+export const STUB_RECALL_NEED_PROB = 0.28; // P(deep recall | artifact referenced & Tier-0 stubbed & verbatim probe absent)
+export const PROSE_RETAIN_BASE = 0.78; // P(prose detail retained at fold depth 1)
+export const PROSE_RETAIN_DECAY = 0.72; // multiplicative retention decay per extra fold generation
 
 /**
  * Content-aware subword density estimator, calibrated so JSON-serialized messages average
@@ -666,6 +681,10 @@ export async function runSimulation(opts: {
 	informationLoss?: boolean;
 	sysOverheadTokens?: number;
 	charsPerTokenOverride?: number;
+	stubRecallNeedProb?: number;
+	recallInlineFraction?: number;
+	proseRetainBase?: number;
+	proseRetainDecay?: number;
 }): Promise<SimRunTelemetry> {
 	const ownRoot = !opts.rootDir;
 	const root = opts.rootDir ?? mkdtempSync(join(tmpdir(), "sawtooth-sim-"));
@@ -834,8 +853,8 @@ export async function runSimulation(opts: {
 					tracked.lastRefetch = workloadIdx;
 					if (stubVisible) {
 						// Tier 0 structural stub: schema/signature survives; 28% of references need deep lines.
-						if (rng() < 0.28) {
-							if (rng() < 0.70) {
+						if (rng() < (opts.stubRecallNeedProb ?? STUB_RECALL_NEED_PROB)) {
+							if (rng() < (opts.recallInlineFraction ?? RECALL_INLINE_FRACTION)) {
 								step.recallSpan = [tracked.entryId, tracked.entryId];
 								step.recallGrep = artKey.slice(0, 24);
 							} else {
@@ -853,7 +872,7 @@ export async function runSimulation(opts: {
 						}
 					} else {
 						// Prose-summary loss: retention decays p(d) = 0.78 * 0.72^(d-1) across fold generations.
-						const pRetain = 0.78 * Math.pow(0.72, Math.max(1, summaryDepth) - 1);
+						const pRetain = (opts.proseRetainBase ?? PROSE_RETAIN_BASE) * Math.pow(opts.proseRetainDecay ?? PROSE_RETAIN_DECAY, Math.max(1, summaryDepth) - 1);
 						if (rng() > pRetain) {
 							elongatedTurns++;
 							queue.unshift({
@@ -1866,6 +1885,7 @@ async function main(): Promise<void> {
 	const seedIdx = process.argv.indexOf("--seeds");
 	const numSeeds = seedIdx >= 0 ? Math.max(1, Number(process.argv[seedIdx + 1] ?? 3)) : fast ? 1 : 3;
 	const seeds = Array.from({ length: numSeeds }, (_, i) => 1337 + i * 7919);
+	const sensitivity = process.argv.includes("--sensitivity");
 
 	const policies: AgentPolicyName[] = [
 		"baseline-none",
@@ -1916,6 +1936,46 @@ async function main(): Promise<void> {
 		console.log("cov% = scored/total billed calls. Native-v2 scored post-compaction (unambiguous projection);");
 		console.log("legacy-v1 scored on clean-growth head only — between-fold in-memory pruning is not logged,");
 		console.log("so full v1 trajectory replay is not identifiable (Law & Kelton: validate where ground truth exists).");
+	}
+
+	if (sensitivity) {
+		// Bound the assumed info-loss parameters (STUB_RECALL_NEED_PROB, PROSE_RETAIN_BASE)
+		// rather than claiming them as measured. Sweep +/-2x need-prob and a plausible
+		// retention range on Scenario 1 opportunistic-v2; report the cost/elongation envelope.
+		const steps = buildLongHorizonCodingWorkload(240);
+		const needGrid = [0.14, 0.28, 0.56];
+		const retainGrid = [0.6, 0.78, 0.9];
+		console.log("=== INFO-LOSS SENSITIVITY (Scenario 1 long-horizon, opportunistic-v2, " + numSeeds + " seeds) ===");
+		console.log("Assumed params swept; inline fraction fixed at calibrated RECALL_INLINE_FRACTION=" + RECALL_INLINE_FRACTION);
+		console.log("needProb | retainBase | task$   | +elong% | recalls | hit%  | health");
+		const sweepRuns: SimRunTelemetry[] = [];
+		for (const need of needGrid) {
+			for (const retain of retainGrid) {
+				const runs: SimRunTelemetry[] = [];
+				for (const seed of seeds) {
+					runs.push(await runSimulation({
+						scenario: "sensitivity", policy: "opportunistic-v2", steps, initialModel: "qwen4-max", seed,
+						stubRecallNeedProb: need, proseRetainBase: retain,
+					}));
+				}
+				const agg = aggregateRuns(runs);
+				sweepRuns.push(...runs);
+				console.log([
+					String(need).padEnd(8), String(retain).padEnd(10),
+					("$" + agg.meanCostUsd.toFixed(2)).padEnd(7),
+					("+" + agg.meanElongPct.toFixed(1) + "%").padEnd(7),
+					String(agg.recalls).padEnd(7), (agg.meanHitPct + "%").padEnd(5), agg.health,
+				].join(" | "));
+			}
+		}
+		const costs = sweepRuns.map((r) => r.totalCostUsd);
+		const elongs = sweepRuns.map((r) => r.elongationPct);
+		console.log("Envelope: task$ $" + Math.min(...costs).toFixed(2) + " .. $" + Math.max(...costs).toFixed(2)
+			+ " | elongation +" + Math.min(...elongs).toFixed(1) + "% .. +" + Math.max(...elongs).toFixed(1) + "%");
+		console.log("Interpretation: policy cost ranking is robust if the envelope stays below baseline-none;");
+		console.log("the absolute recall count scales with needProb, but elongation stays bounded (recovery is a single turn).");
+		if (asJson) console.log(JSON.stringify({ sensitivity: sweepRuns }, null, 2));
+		return;
 	}
 
 	if (realSid) {

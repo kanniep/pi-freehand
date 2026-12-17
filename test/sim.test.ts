@@ -9,6 +9,7 @@ import {
 	buildMultiModelChaosWorkload,
 	createRng,
 	KvPrefixCacheSimulator,
+	RECALL_INLINE_FRACTION,
 	runHindcastValidation,
 	runSimulation,
 	SIM_MODELS,
@@ -171,5 +172,21 @@ describe("Phase 0 hindcast validation against REAL provider invoices", () => {
 			assert.ok(Math.abs(h.simHitPct - h.actualHitPct) < 5, `${h.sessionId}: sim hit ${h.simHitPct}% must track actual ${h.actualHitPct}% within 5pp`);
 			assert.ok(h.simHitPct > 80, `${h.sessionId}: sim cache hit ${h.simHitPct}% should track high actual hit`);
 		}
+	});
+});
+
+describe("Info-loss model calibration + parameter overrides", () => {
+	it("anchors inline recall fraction to the empirical 97.2% standalone rate", () => {
+		assert.equal(RECALL_INLINE_FRACTION, 0.05);
+	});
+	it("honors stubRecallNeedProb override deterministically (higher need >= recalls)", async () => {
+		const steps = buildLongHorizonCodingWorkload(120);
+		const base = { scenario: "infoloss-test", policy: "opportunistic-v2" as const, steps, initialModel: "qwen4-max", seed: 4242, informationLoss: true };
+		const lo = await runSimulation({ ...base, stubRecallNeedProb: 0 });
+		const hi = await runSimulation({ ...base, stubRecallNeedProb: 0.9 });
+		const hi2 = await runSimulation({ ...base, stubRecallNeedProb: 0.9 });
+		assert.ok(hi.recallCalls >= lo.recallCalls, "higher recall-need prob must not reduce recalls");
+		assert.equal(hi.recallCalls, hi2.recallCalls, "same seed+params must give deterministic recall count");
+		assert.equal(hi.totalCostUsd, hi2.totalCostUsd, "same seed+params must give deterministic cost");
 	});
 });

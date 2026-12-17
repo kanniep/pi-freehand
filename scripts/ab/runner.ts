@@ -36,7 +36,11 @@ export interface RunnerOpts {
 interface Block { blockId: string; task: TaskDef; seed: number; order: ArmName[] }
 
 function buildBlocks(opts: RunnerOpts): Block[] {
-	const tasks = opts.taskIds.includes("all") ? TASKS : opts.taskIds.map((id) => taskById(id)).filter((t): t is TaskDef => !!t);
+	let tasks: TaskDef[];
+	if (opts.taskIds.includes("all")) tasks = TASKS;
+	else if (opts.taskIds.includes("long")) tasks = TASKS.filter((t) => t.long);
+	else if (opts.taskIds.includes("smoke")) tasks = TASKS.filter((t) => !t.long);
+	else tasks = opts.taskIds.map((id) => taskById(id)).filter((t): t is TaskDef => !!t);
 	const blocks: Block[] = [];
 	let bi = 0;
 	for (const task of tasks) {
@@ -109,6 +113,7 @@ async function runLiveBlockArm(block: Block, arm: ArmName, orderIdx: number, opt
 	const armExt = def.extensionRelPath ? join(opts.rootDir, def.extensionRelPath) : null;
 	const sid = (block.blockId + "-" + arm).replace(/[^A-Za-z0-9._-]/g, "-");
 	const args = ["-ne", "-nc", "-ns", "-np", "--no-themes", "--no-mcp", "-a",
+		"-e", "builtin:codemode",
 		"--mode", "json", "--model", opts.model, "--thinking", opts.thinking, "--session-dir", sessionStore];
 	if (armExt) args.push("-e", armExt);
 	if (opts.fork) args.push("--fork", opts.fork, "--session-id", sid);
@@ -178,10 +183,10 @@ function parseArgs(argv: string[]): RunnerOpts {
 	const armsRaw = get("--arms", "baseline-none,sawtooth").split(",").map((s) => s.trim()).filter(Boolean);
 	const arms = armsRaw.filter((a): a is ArmName => (ARM_ORDER as string[]).includes(a));
 	const seeds = Math.max(1, Number(get("--seeds", "3")));
-	const taskIds = get("--tasks", "all").split(",").map((s) => s.trim()).filter(Boolean);
+	const taskIds = get("--tasks", "long").split(",").map((s) => s.trim()).filter(Boolean);
 	return {
 		arms: arms.length ? arms : ["baseline-none", "sawtooth"], seeds, taskIds,
-		model: get("--model", process.env.PI_AB_MODEL ?? "qwen4-max"), thinking: get("--thinking", "low"),
+		model: get("--model", process.env.PI_AB_MODEL ?? "gemini-4-carbon"), thinking: get("--thinking", "low"),
 		shuffleSeed: Number(get("--shuffle-seed", "1337")), dryRun: has("--dry-run"),
 		fork: has("--fork") ? get("--fork", "") : undefined, piBin: get("--pi", "pi"),
 		timeoutSec: Number(get("--timeout", "600")), keep: has("--keep"),

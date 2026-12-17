@@ -35,10 +35,23 @@ npm run ab -- --arms baseline-none,masking-only,summary-only,sawtooth --seeds 5
 npm run ab -- --fork <sid8> --seeds 2   # real-prefix matched blocks (fork a recorded session)
 npm run ab:analyze -- --in scripts/ab/results.jsonl
 \`\`\`
-Flags: \`--model\` (default qwen4-max / \$PI_AB_MODEL), \`--thinking\` (default low),
+Flags: \`--model\` (default gemini-4-carbon / \$PI_AB_MODEL), \`--thinking\` (default low),
 \`--tasks all|id,id\`, \`--timeout\` sec/run, \`--keep\` (retain task dirs), \`--out\`, \`--no-analyze\`.
 
 Each run appends one RunResult to results.jsonl and saves raw events to runs/<block>/<arm>.jsonl.
+
+## Context-window sizing (CRITICAL)
+The soft budget is 0.15 x contextWindow. Default gemini-4-carbon has a **1M window** =>
+~157k tokens before any policy folds. The long tasks are sized to ingest >157k tokens
+(fee-migration: 40 modules the agent must read+edit; duration-triage: a ~660k-char log
+read in full + 12 modules). On a smaller-window model the same tasks cross even sooner.
+If you shrink the tasks or pick a huge window without scaling fuel, the run is NULL
+(no compaction triggers, all arms identical).
+
+## Budget warning
+Carbon 1M + >157k-token tasks => each live block ingests ~160k+ tokens across many turns.
+Expect ~\$1-3 per block; 30 blocks x 2 arms ~ \$60-180. Pilot ONE block first (--seeds 1
+--tasks fee-migration) to measure real per-block cost before committing to a full run.
 
 ## Power
 Sim predicts ~25% savings; paired SD ~30% of mean => ~12-15 blocks minimum for 80% power

@@ -117,7 +117,7 @@ describe("A/B objective graders discriminate buggy vs fixed", () => {
 			"feature-slugify": ["slugify.js", "export function slugify(t){return t.normalize('NFD').replace(/[\\u0300-\\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'');}"],
 			"refactor-config": ["config.js", "export function parseConfig(text){const o={};for(const line of text.split('\\n')){const s=line.trim();if(!s||s.startsWith('#'))continue;const i=s.indexOf('=');if(i<0)continue;const k=s.slice(0,i).trim();let v=s.slice(i+1).trim();if((v[0]==='\"'&&v.endsWith('\"'))||(v[0]===\"'\"&&v.endsWith(\"'\")))v=v.slice(1,-1);if(v==='true')o[k]=true;else if(v==='false')o[k]=false;else if(/^-?\\d+$/.test(v))o[k]=Number(v);else o[k]=v;}return o;}"],
 		};
-		for (const task of TASKS) {
+		for (const task of TASKS.filter((t) => !t.long)) {
 			const dir = mkdtempSync(join(tmpdir(), "ab-grade-"));
 			try {
 				task.setup(dir);
@@ -126,6 +126,18 @@ describe("A/B objective graders discriminate buggy vs fixed", () => {
 				writeFileSync(join(dir, file), code);
 				const res = task.check(dir);
 				assert.equal(res.success, true, task.id + " must PASS on correct fix: " + res.detail);
+			} finally { rmSync(dir, { recursive: true, force: true }); }
+		}
+	});
+});
+
+describe("A/B long-horizon tasks fail on buggy setup", () => {
+	it("each long task grader fails on initial buggy code", () => {
+		for (const task of TASKS.filter((t) => t.long)) {
+			const dir = mkdtempSync(join(tmpdir(), "ab-long-"));
+			try {
+				task.setup(dir);
+				assert.equal(task.check(dir).success, false, task.id + " must fail on buggy setup");
 			} finally { rmSync(dir, { recursive: true, force: true }); }
 		}
 	});

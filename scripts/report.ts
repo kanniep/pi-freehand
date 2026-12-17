@@ -171,7 +171,9 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 				// a real meter co-occurring on the same record (quoted source/output never
 				// carries one, which keeps contamination out).
 				for (const n of line.matchAll(NOTE_RE)) {
-					noteEvents.push({ turn, type: n[1]! });
+					// Real notes ride the statusLine after the meter; quoted note text in
+					// tool output (e.g. a session grepping transcripts) precedes it.
+					if (n.index > m.index) noteEvents.push({ turn, type: n[1]! });
 				}
 			}
 			const e = EDIT_RE.exec(line);

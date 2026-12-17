@@ -187,8 +187,13 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 			}
 			if (GATE_RE.test(line)) gateHits += 1;
 		}
-		// Recall calls are assistant toolCall records (compact JSON: "name":"compact_context").
-		if (line.includes('"name":"compact_context"') && line.includes('"recall"')) recallCalls += 1;
+		// Recall calls are direct compact_context calls or codemode tools.compact_context({recall:...}) sub-calls.
+		if (
+			(line.includes('"name":"compact_context"') && line.includes('"recall"')) ||
+			(line.includes('"name":"codemode"') && /compact_context\s*\(\s*\{[^}]*recall/.test(line))
+		) {
+			recallCalls += 1;
+		}
 		if (line.includes('"isError":true')) {
 			errors += 1;
 			const tn = /"toolName":"([^"]+)"/.exec(line);
@@ -272,7 +277,7 @@ function fmt(n: number | null, suffix = ""): string {
 	return n == null ? "-" : String(n) + suffix;
 }
 
-function scanNativeV2File(filePath: string): SessionReport | null {
+export function scanNativeV2File(filePath: string): SessionReport | null {
 	const raw = readFileSync(filePath, "utf8");
 	if (!raw.includes("pi-sawtooth:meter") && !raw.includes('"type":"context_edit"')) return null;
 	if (!raw.includes("[m] t")) return null;
@@ -348,7 +353,12 @@ function scanNativeV2File(filePath: string): SessionReport | null {
 			}
 		}
 		if (line.includes('"role":"toolResult"') && GATE_RE.test(line)) gateHits += 1;
-		if (line.includes('"name":"compact_context"') && line.includes('"recall"')) recallCalls += 1;
+		if (
+			(line.includes('"name":"compact_context"') && line.includes('"recall"')) ||
+			(line.includes('"name":"codemode"') && /compact_context\s*\(\s*\{[^}]*recall/.test(line))
+		) {
+			recallCalls += 1;
+		}
 		if (line.includes('"isError":true')) {
 			errors += 1;
 			const tn = /"toolName":"([^"]+)"/.exec(line);

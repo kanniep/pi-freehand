@@ -329,10 +329,13 @@ export function planSurgicalCuration(
 	const foldStartIdx =
 		preservedSummaryToks > MAX_PRESERVED_SUMMARY_TOKENS ? 0 : Math.min(preservedPrefixIdx, Math.max(0, curatable.length - 1));
 
-	// 1. Bulky outlier toolResults (>=3k tokens / 12k chars) in curatable region (index >= foldStartIdx)
+	// 1. Bulky outlier toolResults (>=3k tokens / 12k chars) from foldStartIdx up to entries.length - 4
+	// (protects the latest 2 tool turns raw while allowing in-place [id,id] Tier 0 stubs near the tail
+	// before 24k tokens pile on top of them and blow past R* <= 15t on 19x-24x cache-discount models!).
+	const outlierScanLimit = Math.max(curatable.length, entries.length - 4);
 	const allBulkyOutputs: SurgicalOutputCandidate[] = [];
-	for (let i = foldStartIdx; i < curatable.length; i++) {
-		const e = curatable[i]!;
+	for (let i = foldStartIdx; i < outlierScanLimit; i++) {
+		const e = entries[i]!;
 		if (e.record.role !== "toolResult") continue;
 		const chars = entryTextPreview(e).chars;
 		if (chars >= 12_000) {
@@ -409,7 +412,7 @@ export function planSurgicalCuration(
 	const needsSummaryRollup = preservedSummaryToks > MAX_PRESERVED_SUMMARY_TOKENS;
 	// Tail-surgical must clear >=80% of excessTokens in <=3 outlier outputs (or 1 tail subtask) while
 	// keeping >=55% of context cached; otherwise a single Regime 2 sawtooth fold strictly dominates.
-	const minSurgicalSave = Math.max(8_000, Math.round(excessTokens * 0.80));
+	const minSurgicalSave = Math.max(4_800, Math.round(excessTokens * 0.80));
 	const minPreservedPrefixRatio = 0.55;
 
 	interface CandidateBatch {
@@ -642,7 +645,11 @@ export function buildOpportunisticNote(
 ): string | null {
 	if (plan.suggestedCallArg.includes("start, end")) return null;
 	const coldCache = Boolean(opts?.coldCache);
-	if (!coldCache && bulkyTotalTokens < 12_000) return null;
+	if (!coldCache && plan.estBreakEvenTurns !== null && plan.estBreakEvenTurns > MAX_TAIL_SURGICAL_BREAKEVEN_TURNS) {
+		return null;
+	}
+	const minBulky = plan.regime === "tail-surgical" ? 6_000 : 12_000;
+	if (!coldCache && bulkyTotalTokens < minBulky) return null;
 	const discountLabel = (Math.round((opts?.cacheDiscount ?? CACHE_DISCOUNT_RATIO) * 100) / 100).toString() + "x";
 	const nag = noticeCount >= 3
 		? " (notice #" + String(noticeCount) + ": the CURATE GATE will force a fold at 15% regardless — folding the suggested batch now is cheaper than waiting)"
@@ -855,6 +862,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let consecutiveBlockedTurns = 0;
 	let lastBlockedTurn: number | null = null;
 	let lastGateRecovery: { turn: number; ratioAfter: number } | null = null;
+	let lastCuratedTurn: number | null = null;
 	let opportunisticNotices = 0;
 	let pendingModelSwitchFreeFold = false;
 
@@ -865,6 +873,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		consecutiveBlockedTurns = 0;
 		lastBlockedTurn = null;
 		lastGateRecovery = null;
+		lastCuratedTurn = null;
 		pendingModelSwitchFreeFold = false;
 	}
 
@@ -872,6 +881,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		turnsOverSoftBudget = 0;
 		consecutiveBlockedTurns = 0;
 		lastBlockedTurn = null;
+		lastCuratedTurn = currentTurn;
 		graceUntilTurn = currentTurn + POST_EDIT_GRACE_TURNS;
 	}
 
@@ -1128,6 +1138,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	pi.on("model_select", (event) => {
 		pendingModelSwitchFreeFold = true;
+		// Grant 1 turn of grace on model downsize (e.g. 1M -> 200k) so the agent receives
+		// an updated [m] meter & suggestedCallArg before CURATE GATE blocks tool calls.
+		if (manager) {
+			graceUntilTurn = Math.max(graceUntilTurn ?? 0, manager.meta.turn + 1);
+		}
 		manager?.configure({ contextWindow: event.model.contextWindow });
 		if (manager && !isNativeBridge(manager)) manager.saveState();
 	});
@@ -1191,6 +1206,18 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			const canEmitBoundary = Array.isArray((event as Partial<TurnEndEvent>).entries);
 			if (assistant.stopReason === "error") {
 				currentManager.discardStaged();
+				if (canEmitBoundary) {
+					const dropDrafts: Array<{ type: "context_edit"; targetId: string; replacement: null }> = [];
+					if (event.messageEntryId) {
+						dropDrafts.push({ type: "context_edit", targetId: event.messageEntryId, replacement: null });
+					}
+					for (const trId of event.toolResultEntryIds ?? []) {
+						dropDrafts.push({ type: "context_edit", targetId: trId, replacement: null });
+					}
+					if (dropDrafts.length > 0) {
+						return { entries: [...event.entries, ...dropDrafts] };
+					}
+				}
 				return;
 			}
 			if (assistant.stopReason === "aborted") {
@@ -1234,10 +1261,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			const targetTok = Math.round((currentManager.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
 			const excessTok = Math.max(4_000, ctxTok - targetTok);
 			const penaltyFactor = computeCachePenaltyFactor(ctx.model);
-			const coldCache =
-				pendingModelSwitchFreeFold ||
-				(ctxTok >= 30_000 && currentManager.meta.lastCacheReadTokens < ctxTok * 0.5);
+			const coldCache = pendingModelSwitchFreeFold;
 			pendingModelSwitchFreeFold = false;
+			const inPostEditCooldown =
+				!coldCache && lastCuratedTurn !== null && currentManager.meta.turn - lastCuratedTurn <= 3;
 			const plan = overSoft ? planSurgicalCuration(activeEntries, excessTok, { penaltyFactor }) : null;
 			let statusLine = formatMeterWithFill(currentManager.meta, {
 				idSpan: [firstId, lastId],
@@ -1249,8 +1276,14 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					? (buildGateEscalationNote(lastGateRecovery, currentManager.meta.turn) ?? undefined)
 					: undefined,
 			});
-			if (!overSoft && ratio !== null && ratio >= SOFT_BUDGET_RATIO * 0.5) {
-				const oppPlan = planSurgicalCuration(activeEntries, excessTok, { penaltyFactor });
+			if (!overSoft && !inPostEditCooldown && ratio !== null && ratio >= SOFT_BUDGET_RATIO * 0.5) {
+				// Probe near-tail Tier 0 / tail-surgical outlier eviction first (sized to 6k single-outlier floor);
+				// fall back to full excessTok sawtooth plan when no cheap tail outlier exists.
+				const surgicalOppPlan = planSurgicalCuration(activeEntries, 6_000, { penaltyFactor });
+				const oppPlan =
+					!coldCache && surgicalOppPlan.regime === "tail-surgical"
+						? surgicalOppPlan
+						: planSurgicalCuration(activeEntries, excessTok, { penaltyFactor: coldCache ? 0 : penaltyFactor });
 				const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
 				const note = buildOpportunisticNote(oppPlan, bulkyTotal, opportunisticNotices + 1, {
 					coldCache,
@@ -1260,7 +1293,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					opportunisticNotices += 1;
 					statusLine += "\n" + note;
 				}
-			} else {
+			} else if (overSoft || ratio === null || ratio < SOFT_BUDGET_RATIO * 0.5) {
 				opportunisticNotices = 0;
 			}
 
@@ -1326,8 +1359,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const targetTok = Math.round((legacy.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
 		const penaltyFactor = computeCachePenaltyFactor(ctx.model);
-		const coldCache = pendingModelSwitchFreeFold || (ctxTok >= 30_000 && legacy.meta.lastCacheReadTokens < ctxTok * 0.5);
+		const coldCache = pendingModelSwitchFreeFold;
 		pendingModelSwitchFreeFold = false;
+		const inPostEditCooldown =
+			!coldCache && lastCuratedTurn !== null && legacy.meta.turn - lastCuratedTurn <= 3;
 		const plan = overSoft ? planSurgicalCuration(activeBeforeTurn, excessTok, { penaltyFactor }) : null;
 		let statusLine = formatMeterWithFill(legacy.meta, {
 			idSpan: [firstId, lastId],
@@ -1337,10 +1372,12 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			suggestedCallArg: plan?.suggestedCallArg,
 			escalationNote: overSoft ? (buildGateEscalationNote(lastGateRecovery, legacy.meta.turn) ?? undefined) : undefined,
 		});
-		// Below-gate opportunistic nudge: bulky outputs are cheap to fold even under budget,
-		// and cold-cache / model-switch turns make sawtooth folding virtually free (~0 extra bust).
-		if (!overSoft && ratio !== null && ratio >= SOFT_BUDGET_RATIO * 0.5) {
-			const oppPlan = planSurgicalCuration(activeBeforeTurn, excessTok, { penaltyFactor });
+		if (!overSoft && !inPostEditCooldown && ratio !== null && ratio >= SOFT_BUDGET_RATIO * 0.5) {
+			const surgicalOppPlan = planSurgicalCuration(activeBeforeTurn, 6_000, { penaltyFactor });
+			const oppPlan =
+				!coldCache && surgicalOppPlan.regime === "tail-surgical"
+					? surgicalOppPlan
+					: planSurgicalCuration(activeBeforeTurn, excessTok, { penaltyFactor });
 			const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
 			const note = buildOpportunisticNote(oppPlan, bulkyTotal, opportunisticNotices + 1, {
 				coldCache,
@@ -1350,7 +1387,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				opportunisticNotices += 1;
 				statusLine += "\n" + note;
 			}
-		} else {
+		} else if (overSoft || ratio === null || ratio < SOFT_BUDGET_RATIO * 0.5) {
 			opportunisticNotices = 0;
 		}
 		legacy.appendTurn(assistant, event.toolResults, statusLine);

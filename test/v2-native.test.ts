@@ -419,7 +419,10 @@ describe("pi-sawtooth v2 Native Pi 1.10 SessionManager DAG integration", () => {
 				entries: [],
 				continue: false,
 			});
-			assert.equal(boundaryRes, undefined);
+			assert.deepEqual(boundaryRes, {
+				entries: [{ type: "context_edit", targetId: errId, replacement: null }],
+			});
+			applyBoundaryDraftsToSessionManager(h.sm, (boundaryRes as any).entries);
 			assert.ok(
 				JSON.stringify(h.sm.buildSessionProjection().messages).includes("RAW_PAYLOAD_KEEP_ME_"),
 				"Error turn must not commit staged context_edit drafts",

@@ -497,25 +497,69 @@ export class NativeSessionBridge {
 			const allEditable = replaced.every((e) => e.editable);
 			if (allEditable) {
 				if (item.hasSummary) {
-					const anchor =
-						replaced.find((e) => e.message.role === "user" || e.message.role === "custom") ?? replaced[0]!;
-					for (const entry of replaced) {
-						if (entry.sessionEntryId === anchor.sessionEntryId) {
-							const needsBlocks =
-								entry.message.role === "assistant" || entry.message.role === "toolResult";
+					const userAnchor = replaced.find(
+						(e) => e.message.role === "user" || e.message.role === "custom",
+					);
+					// If replaced contains only [assistant, toolResult, ...] turns with no user/custom
+					// message, anchor the summary on the last assistant+toolResult pair instead of turning
+					// replaced[0] into a bare assistant message (which would collide with a following assistant!).
+					let lastToolAsstIdx = -1;
+					if (!userAnchor) {
+						for (let k = replaced.length - 2; k >= 0; k--) {
+							if (replaced[k]!.message.role === "assistant" && replaced[k + 1]!.message.role === "toolResult") {
+								lastToolAsstIdx = k;
+								break;
+							}
+						}
+					}
+					if (!userAnchor && lastToolAsstIdx >= 0) {
+						for (let k = 0; k < lastToolAsstIdx; k++) {
 							drafts.push({
 								type: "context_edit",
-								targetId: entry.sessionEntryId,
-								replacement: {
-									content: needsBlocks ? [{ type: "text", text: taggedSummary }] : taggedSummary,
-								},
-							});
-						} else {
-							drafts.push({
-								type: "context_edit",
-								targetId: entry.sessionEntryId,
+								targetId: replaced[k]!.sessionEntryId,
 								replacement: null,
 							});
+						}
+						// Keep replaced[lastToolAsstIdx] (assistant toolCall frame) intact and put summary on its toolResult(s)
+						let placedPrimary = false;
+						for (let k = lastToolAsstIdx + 1; k < replaced.length; k++) {
+							const entry = replaced[k]!;
+							if (entry.message.role === "toolResult") {
+								const txt = !placedPrimary ? taggedSummary : "[omitted — see condensed summary above]";
+								placedPrimary = true;
+								drafts.push({
+									type: "context_edit",
+									targetId: entry.sessionEntryId,
+									replacement: { content: [{ type: "text", text: txt }] },
+								});
+							} else {
+								drafts.push({
+									type: "context_edit",
+									targetId: entry.sessionEntryId,
+									replacement: null,
+								});
+							}
+						}
+					} else {
+						const anchor = userAnchor ?? replaced[0]!;
+						for (const entry of replaced) {
+							if (entry.sessionEntryId === anchor.sessionEntryId) {
+								const needsBlocks =
+									entry.message.role === "assistant" || entry.message.role === "toolResult";
+								drafts.push({
+									type: "context_edit",
+									targetId: entry.sessionEntryId,
+									replacement: {
+										content: needsBlocks ? [{ type: "text", text: taggedSummary }] : taggedSummary,
+									},
+								});
+							} else {
+								drafts.push({
+									type: "context_edit",
+									targetId: entry.sessionEntryId,
+									replacement: null,
+								});
+							}
 						}
 					}
 				} else {

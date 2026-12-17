@@ -250,9 +250,11 @@ export class NativeSessionBridge {
 			this.usageHydratedLeafId = leafId;
 		}
 
-		const active = this.getActiveEntries();
-		const measured = measureTextAndImages(active.map((e) => e.message));
-		this.meta.contextEstimate = estimateTokensFromChars(measured.chars) + measured.images * 1_200;
+		if (this.meta.lastContextTokens === 0 || this.pendingBatches.length > 0) {
+			const active = this.getActiveEntries();
+			const measured = measureTextAndImages(active.map((e) => e.message));
+			this.meta.contextEstimate = estimateTokensFromChars(measured.chars) + measured.images * 1_200;
+		}
 	}
 
 	private isDescendantContinue(branch: readonly SessionEntry[]): boolean {

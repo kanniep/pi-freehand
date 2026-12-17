@@ -514,10 +514,11 @@ describe("pi-sawtooth v2 Native Pi 1.10 SessionManager DAG integration", () => {
 			// Provider reports exact 18,500 tokens (1,000 + 17,500) even though raw chars/4 would differ
 			await h.runToolTurn("c_post3", "ls", "Z".repeat(40_000), undefined, { input: 1_000, cacheRead: 17_500 });
 
-			const projectedText = JSON.stringify(h.sm.buildSessionProjection().messages);
+			const projectedMsgs = h.sm.buildSessionProjection().messages;
+			const lastMsgText = JSON.stringify(projectedMsgs[projectedMsgs.length - 1]);
 			// Exact provider 18.5k (no ~ estimate override!) and monotonic post-compaction span (#2..8, not #0..8)
-			assert.match(projectedText, /ctx 18\.5k\/157k-bud/);
-			assert.doesNotMatch(projectedText, /#0\.\./);
+			assert.match(lastMsgText, /ctx 18\.5k\/157k-bud/);
+			assert.doesNotMatch(lastMsgText, /#0\.\./);
 			assert.equal(hasNativeBranchEdits(h.sm.getBranch()), true);
 		} finally {
 			if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

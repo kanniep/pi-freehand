@@ -166,10 +166,12 @@ function scanSession(dir: string, id: string, store: string): SessionReport | nu
 						u: m[10] ? parseTok(m[10]) : 0,
 					});
 				}
-				if (line.includes('"role":"user"')) {
-					for (const n of line.matchAll(NOTE_RE)) {
-						noteEvents.push({ turn, type: n[1]! });
-					}
+				// Notes ride the statusLine (meter + note) on user records for text-only
+				// turns and on toolResult records for tool-call turns — scan both, gated on
+				// a real meter co-occurring on the same record (quoted source/output never
+				// carries one, which keeps contamination out).
+				for (const n of line.matchAll(NOTE_RE)) {
+					noteEvents.push({ turn, type: n[1]! });
 				}
 			}
 			const e = EDIT_RE.exec(line);

@@ -25,6 +25,8 @@ import sawtoothExtension, {
 	buildOpportunisticNote,
 	buildCompactionLandmarks,
 	computeBreakEvenTurns,
+	computeCachePenaltyFactor,
+	computeEffectiveCacheDiscount,
 	computeStagedFoldFacts,
 	formatMeterWithFill,
 	isCompactingToolCall,
@@ -674,6 +676,29 @@ describe("break-even advisory & opportunistic nudge", () => {
 		const nag = buildOpportunisticNote(concrete, 20_000, 3);
 		assert.ok(nag !== null && nag.includes("notice #3"));
 		assert.ok(nag !== null && nag.includes("CURATE GATE will force"));
+
+		// Cold-cache / model-switch free-fold window fires even when bulky outliers < 12k
+		const cold = buildOpportunisticNote(concrete, 3_000, 1, { coldCache: true, cacheDiscount: 0.05 });
+		assert.ok(cold !== null && cold.includes("[m] opportunistic"));
+		assert.ok(cold.includes("cold-cache free-fold window"));
+
+		// Warm-cache note displays the model's actual effective cache discount (e.g. 0.05x on Gemini 4)
+		const geminiWarm = buildOpportunisticNote(concrete, 20_000, 1, { coldCache: false, cacheDiscount: 0.05 });
+		assert.ok(geminiWarm !== null && geminiWarm.includes("0.05x"));
+	});
+
+	it("computeCachePenaltyFactor calibrates Yang Eq. 2 R* to live model pricing", () => {
+		assert.equal(computeCachePenaltyFactor(null), 9);
+		const gemini4 = { cost: { input: 4, cacheRead: 0.2, cacheWrite: 0 } };
+		assert.equal(computeCachePenaltyFactor(gemini4), 19);
+		assert.equal(computeEffectiveCacheDiscount(gemini4), 0.05);
+		const qwen4 = { cost: { input: 1.5, cacheRead: 0.075, cacheWrite: 1.875 } };
+		assert.equal(computeCachePenaltyFactor(qwen4), 24);
+		assert.equal(computeEffectiveCacheDiscount(qwen4), 0.04);
+		const glm53 = { cost: { input: 1.4, cacheRead: 0.26, cacheWrite: 0 } };
+		assert.equal(computeCachePenaltyFactor(glm53), 4.38);
+		assert.ok(computeBreakEvenTurns(20_000, 20_000, computeCachePenaltyFactor(glm53)) < 5);
+		assert.equal(computeBreakEvenTurns(20_000, 20_000, computeCachePenaltyFactor(gemini4)), 19);
 	});
 });
 

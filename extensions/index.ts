@@ -193,9 +193,52 @@ function isAlreadyCondensedSingleSummary(chunk: ActiveEntry[]): boolean {
 	return chunk.length === 1 && isCondensedSummaryEntry(chunk[0]!);
 }
 
-export function computeBreakEvenTurns(netSavedTokens: number, suffixRebuildTokens: number): number {
+export interface ModelCostLike {
+	cost?: {
+		input?: number;
+		cacheRead?: number;
+		cacheWrite?: number;
+	};
+}
+
+const DEFAULT_CACHE_PENALTY_FACTOR = (1 - CACHE_DISCOUNT_RATIO) / CACHE_DISCOUNT_RATIO; // 9x at c = 0.10
+
+/**
+ * Effective cache-read discount ratio c = w_read / w_bust from live model pricing
+ * (e.g. Gemini 4 = 0.05, Qwen4-Max = 0.04 due to 1.25x cacheWrite, GLM-5.3 = 0.186).
+ */
+export function computeEffectiveCacheDiscount(model?: ModelCostLike | null): number {
+	const cost = model?.cost;
+	const input = cost?.input ?? 0;
+	const cacheRead = cost?.cacheRead ?? 0;
+	const cacheWrite = cost?.cacheWrite ?? 0;
+	const wBust = cacheWrite > 0 ? cacheWrite : input;
+	if (wBust <= 0 || cacheRead <= 0 || cacheRead >= wBust) return CACHE_DISCOUNT_RATIO;
+	return Math.max(0.01, Math.min(0.9, cacheRead / wBust));
+}
+
+/**
+ * Yang et al. Eq. 2 cache-bust penalty multiplier (w_bust - w_read) / w_read,
+ * clamped to [1, 30] so extreme discounts (0.02x) still allow true zero-suffix tail trims.
+ */
+export function computeCachePenaltyFactor(model?: ModelCostLike | null): number {
+	const cost = model?.cost;
+	const input = cost?.input ?? 0;
+	const cacheRead = cost?.cacheRead ?? 0;
+	const cacheWrite = cost?.cacheWrite ?? 0;
+	const wBust = cacheWrite > 0 ? cacheWrite : input;
+	if (wBust <= 0 || cacheRead <= 0) return DEFAULT_CACHE_PENALTY_FACTOR;
+	if (cacheRead >= wBust) return 1;
+	const raw = (wBust - cacheRead) / cacheRead;
+	return Math.round(Math.max(1, Math.min(30, raw)) * 100) / 100;
+}
+
+export function computeBreakEvenTurns(
+	netSavedTokens: number,
+	suffixRebuildTokens: number,
+	penaltyFactor = DEFAULT_CACHE_PENALTY_FACTOR,
+): number {
 	if (netSavedTokens <= 0) return Number.POSITIVE_INFINITY;
-	const penaltyFactor = (1 - CACHE_DISCOUNT_RATIO) / CACHE_DISCOUNT_RATIO; // 9x at c = 0.10
 	return Math.round(((penaltyFactor * Math.max(0, suffixRebuildTokens)) / netSavedTokens) * 10) / 10;
 }
 
@@ -216,7 +259,12 @@ export function computeBreakEvenTurns(netSavedTokens: number, suffixRebuildToken
  *    and keeping the ~24k Hot Tail verbatim. If stacked leading summaries exceed 18k
  *    tokens across many cycles, roll them into the sawtooth fold (AgentFold).
  */
-export function planSurgicalCuration(entries: ActiveEntry[], excessTokens = 25_000): SurgicalCurationPlan {
+export function planSurgicalCuration(
+	entries: ActiveEntry[],
+	excessTokens = 25_000,
+	opts?: { penaltyFactor?: number },
+): SurgicalCurationPlan {
+	const penaltyFactor = opts?.penaltyFactor ?? DEFAULT_CACHE_PENALTY_FACTOR;
 	if (entries.length === 0) {
 		return {
 			regime: "sawtooth-fold",
@@ -357,7 +405,7 @@ export function planSurgicalCuration(entries: ActiveEntry[], excessTokens = 25_0
 			const estSummary = swept.length * 120;
 			const netSaved = Math.max(0, grossRemoved - estSummary);
 			const rebuildSuffix = Math.max(0, suffixToksFrom(anchor.idx) - netSaved);
-			const rStar = computeBreakEvenTurns(netSaved, rebuildSuffix);
+			const rStar = computeBreakEvenTurns(netSaved, rebuildSuffix, penaltyFactor);
 			if (
 				netSaved >= minSurgicalSave &&
 				rebuildSuffix <= MAX_TAIL_SURGICAL_REBUILD_TOKENS &&
@@ -389,7 +437,7 @@ export function planSurgicalCuration(entries: ActiveEntry[], excessTokens = 25_0
 			const estSummary = Math.min(1_800, Math.max(300, Math.round(grossRemoved * 0.08)));
 			const netSaved = Math.max(0, grossRemoved - estSummary);
 			const rebuildSuffix = Math.max(0, suffixToksFrom(cutIdx + 1) + estSummary);
-			const rStar = computeBreakEvenTurns(netSaved, rebuildSuffix);
+			const rStar = computeBreakEvenTurns(netSaved, rebuildSuffix, penaltyFactor);
 			if (
 				preservedPrefix >= totalToks * minPreservedPrefixRatio &&
 				netSaved >= minSurgicalSave &&
@@ -426,7 +474,7 @@ export function planSurgicalCuration(entries: ActiveEntry[], excessTokens = 25_0
 		const estSummary = Math.min(2_200, Math.max(400, Math.round(grossRemoved * 0.06)));
 		const netSaved = Math.max(1, grossRemoved - estSummary);
 		const rebuildSuffix = suffixToksFrom(cutIdx + 1) + estSummary;
-		estBreakEvenTurns = computeBreakEvenTurns(netSaved, rebuildSuffix);
+		estBreakEvenTurns = computeBreakEvenTurns(netSaved, rebuildSuffix, penaltyFactor);
 		suggestedCallArg = `{replaces:[${startEntry.id}, ${endEntry.id}], summary:"..."}`;
 	} else if (outputs.length > 0) {
 		regime = "tail-surgical";
@@ -481,6 +529,7 @@ export function computeStagedFoldFacts(
 	entries: ActiveEntry[],
 	earliestId: number,
 	netSavedTokens: number,
+	penaltyFactor = DEFAULT_CACHE_PENALTY_FACTOR,
 ): StagedFoldFacts {
 	const suffixTokens = entries
 		.filter((e) => e.id >= earliestId)
@@ -490,7 +539,7 @@ export function computeStagedFoldFacts(
 		earliestId,
 		netSavedTokens,
 		suffixRebuildTokens: rebuild,
-		breakEvenTurns: computeBreakEvenTurns(netSavedTokens, rebuild),
+		breakEvenTurns: computeBreakEvenTurns(netSavedTokens, rebuild, penaltyFactor),
 	};
 }
 
@@ -544,16 +593,37 @@ export function buildGateEscalationNote(
  * Below-gate opportunistic nudge: folding bulky outputs is cheap even under budget
  * (cached tokens still cost 0.1x each), so offer the planner's tail-surgical batch.
  */
-export function buildOpportunisticNote(plan: SurgicalCurationPlan, bulkyTotalTokens: number, noticeCount = 1): string | null {
-	if (bulkyTotalTokens < 12_000) return null;
+export interface OpportunisticNoteOptions {
+	/** True when prefix cache just re-primed (<50% hit) or model switched (w_bust is sunk -> free fold). */
+	coldCache?: boolean;
+	/** Effective c = w_read / w_bust for human-readable display (default 0.10). */
+	cacheDiscount?: number;
+}
+
+export function buildOpportunisticNote(
+	plan: SurgicalCurationPlan,
+	bulkyTotalTokens: number,
+	noticeCount = 1,
+	opts?: OpportunisticNoteOptions,
+): string | null {
 	if (plan.suggestedCallArg.includes("start, end")) return null;
+	const coldCache = Boolean(opts?.coldCache);
+	if (!coldCache && bulkyTotalTokens < 12_000) return null;
+	const discountLabel = (Math.round((opts?.cacheDiscount ?? CACHE_DISCOUNT_RATIO) * 100) / 100).toString() + "x";
 	const nag = noticeCount >= 3
 		? " (notice #" + String(noticeCount) + ": the CURATE GATE will force a fold at 15% regardless — folding the suggested batch now is cheaper than waiting)"
 		: "";
+	if (coldCache) {
+		return (
+			"[m] opportunistic (below gate, cold-cache free-fold window): prefix cache just re-primed/switched, so folding now adds ~0 extra cache-bust cost (" +
+			plan.landmarks +
+			"); optional compact_context(" + plan.suggestedCallArg + ")" + nag
+		);
+	}
 	return (
 		"[m] opportunistic (below gate): ~" + formatCompactTokens(bulkyTotalTokens) +
 		" of bulky outputs can fold cheaply (" + plan.landmarks +
-		") — cached tokens still cost 0.1x; optional compact_context(" + plan.suggestedCallArg + ")" + nag
+		") — cached tokens still cost " + discountLabel + "; optional compact_context(" + plan.suggestedCallArg + ")" + nag
 	);
 }
 
@@ -731,6 +801,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let lastBlockedTurn: number | null = null;
 	let lastGateRecovery: { turn: number; ratioAfter: number } | null = null;
 	let opportunisticNotices = 0;
+	let pendingModelSwitchFreeFold = false;
 
 	function resetGateState(): void {
 		stagedThisTurn = false;
@@ -739,6 +810,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		consecutiveBlockedTurns = 0;
 		lastBlockedTurn = null;
 		lastGateRecovery = null;
+		pendingModelSwitchFreeFold = false;
 	}
 
 	function recordSuccessfulCuration(currentTurn: number): void {
@@ -843,7 +915,8 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					const activeEntries = m.getActiveEntries(ctx.model);
 					const earliestId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
 					const netSavedTok = estimateTokensFromChars(Math.max(0, staged.charsBefore - staged.charsAfter));
-					const facts = computeStagedFoldFacts(activeEntries, earliestId, netSavedTok);
+					const penaltyFactor = computeCachePenaltyFactor(ctx.model);
+					const facts = computeStagedFoldFacts(activeEntries, earliestId, netSavedTok, penaltyFactor);
 					const advisory = buildBreakEvenAdvisory(
 						facts,
 						planSurgicalCuration(
@@ -853,6 +926,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 								(m.meta.contextEstimate ?? m.meta.lastContextTokens) -
 									Math.round((m.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO),
 							),
+							{ penaltyFactor },
 						),
 					);
 					if (advisory) responseText += "\n" + advisory;
@@ -931,7 +1005,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const budTok = Math.round(winTok * SOFT_BUDGET_RATIO);
 		const targetTok = Math.round(winTok * TARGET_POST_PRUNE_RATIO);
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
-		const plan = planSurgicalCuration(entries, excessTok);
+		const plan = planSurgicalCuration(entries, excessTok, { penaltyFactor: computeCachePenaltyFactor(ctx.model) });
 		const escalation = buildGateEscalationNote(lastGateRecovery, m.meta.turn);
 		const pct = formatFillPercent(ratio) ?? ">=15%";
 		const why = overCeiling
@@ -974,6 +1048,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("model_select", (event) => {
+		pendingModelSwitchFreeFold = true;
 		manager?.configure({ contextWindow: event.model.contextWindow });
 		manager?.saveState();
 	});
@@ -1072,7 +1147,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const ctxTok = manager.meta.contextEstimate ?? manager.meta.lastContextTokens;
 		const targetTok = Math.round((manager.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
-		const plan = overSoft ? planSurgicalCuration(activeBeforeTurn, excessTok) : null;
+		const penaltyFactor = computeCachePenaltyFactor(ctx.model);
+		const coldCache = pendingModelSwitchFreeFold || (ctxTok >= 30_000 && manager.meta.lastCacheReadTokens < ctxTok * 0.5);
+		pendingModelSwitchFreeFold = false;
+		const plan = overSoft ? planSurgicalCuration(activeBeforeTurn, excessTok, { penaltyFactor }) : null;
 		let statusLine = formatMeterWithFill(manager.meta, {
 			idSpan: [firstId, lastId],
 			nudge: overSoft,
@@ -1081,12 +1159,15 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			suggestedCallArg: plan?.suggestedCallArg,
 			escalationNote: overSoft ? (buildGateEscalationNote(lastGateRecovery, manager.meta.turn) ?? undefined) : undefined,
 		});
-		// Below-gate opportunistic nudge: bulky outputs are cheap to fold even under budget
-		// (cached tokens still cost 0.1x); offer the planner's batch from >=7.5% of window.
+		// Below-gate opportunistic nudge: bulky outputs are cheap to fold even under budget,
+		// and cold-cache / model-switch turns make sawtooth folding virtually free (~0 extra bust).
 		if (!overSoft && ratio !== null && ratio >= SOFT_BUDGET_RATIO * 0.5) {
-			const oppPlan = planSurgicalCuration(activeBeforeTurn, excessTok);
+			const oppPlan = planSurgicalCuration(activeBeforeTurn, excessTok, { penaltyFactor });
 			const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
-			const note = buildOpportunisticNote(oppPlan, bulkyTotal, opportunisticNotices + 1);
+			const note = buildOpportunisticNote(oppPlan, bulkyTotal, opportunisticNotices + 1, {
+				coldCache,
+				cacheDiscount: computeEffectiveCacheDiscount(ctx.model),
+			});
 			if (note) {
 				opportunisticNotices += 1;
 				statusLine += "\n" + note;

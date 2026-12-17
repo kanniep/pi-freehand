@@ -285,10 +285,14 @@ export class KvPrefixCacheSimulator {
 
 		const key = model.provider + ":" + model.id;
 		const prev = this.prefixes.get(key);
+		// Explicit cache_control (Anthropic/Bedrock) has a real wall-clock TTL (~5 min).
+		// Implicit KV caching (Gemini/Qwen/GLM) is best-effort and persists opportunistically:
+		// fleet traces show >300s gaps still hit ~98% (median), so eviction is modeled via the
+		// empirical spontaneous-miss rate + explicit ttlExpired events, NOT a hard wall-clock bust.
 		let warm =
 			prev !== undefined &&
 			opts?.ttlExpired !== true &&
-			nowMs - prev.lastAccessMs <= model.ttlMs;
+			(!model.explicitCacheWrite || nowMs - prev.lastAccessMs <= model.ttlMs);
 
 		let spontaneousMiss = false;
 		if (
@@ -1612,6 +1616,9 @@ export function runHindcastValidation(sessionPrefixes: string[]): HindcastResult
 					outputTokens: u?.output ?? 0,
 					nowMs: ts,
 					rng,
+					// Hindcast reproduces the OBSERVED trajectory in expectation: spontaneous
+					// misses use the empirical per-model bust rate (calibrated to fleet invoices);
+					// wall-clock TTL no longer double-penalizes implicit providers.
 					stochasticEviction: true,
 					charsPerTokenOverride: cal.charsPerToken,
 					staticSysOverheadTokens: cal.sysOverheadTokens,

@@ -127,6 +127,20 @@ describe("KV-prefix cache physics (calibrated provider billing)", () => {
 		assert.ok(grown.usage.cacheRead >= first.totalInputTokens * 0.9, "append-only growth must preserve the chained prefix blocks");
 	});
 
+	it("honors wall-clock TTL for explicit cache_control but not best-effort implicit caching", () => {
+		const msgs = [mkMsg(30000)];
+		const gap = 400_000; // > 300s ttlMs
+		const q = new KvPrefixCacheSimulator();
+		q.evaluateCall(SIM_MODELS["qwen4-max"]!, "", msgs, { ...PHYS, nowMs: 1000 });
+		const qWarm = q.evaluateCall(SIM_MODELS["qwen4-max"]!, "", msgs, { ...PHYS, nowMs: 1000 + gap });
+		assert.ok(qWarm.usage.cacheRead > 0, "implicit KV cache persists opportunistically across long gaps (fleet median hit ~98%)");
+
+		const c = new KvPrefixCacheSimulator();
+		c.evaluateCall(SIM_MODELS["claude-sonnet-4-5"]!, "", msgs, { ...PHYS, nowMs: 1000 });
+		const cCold = c.evaluateCall(SIM_MODELS["claude-sonnet-4-5"]!, "", msgs, { ...PHYS, nowMs: 1000 + gap });
+		assert.equal(cCold.usage.cacheRead, 0, "explicit cache_control busts at its wall-clock TTL");
+	});
+
 	it("produces deterministic seeded spontaneous misses at empirical per-model rates", () => {
 		const run = (seed: number) => {
 			const kv = new KvPrefixCacheSimulator();
@@ -153,7 +167,8 @@ describe("Phase 0 hindcast validation against REAL provider invoices", () => {
 		for (const h of hs) {
 			assert.ok(h.calls > 0, `${h.sessionId}: expected scored calls`);
 			assert.ok(h.ctxMapePct < 15, `${h.sessionId}: ctx MAPE ${h.ctxMapePct}% must be < 15%`);
-			assert.ok(Math.abs(h.costErrorPct) < 45, `${h.sessionId}: cost error ${h.costErrorPct}% must be < 45%`);
+			assert.ok(Math.abs(h.costErrorPct) < 15, `${h.sessionId}: cost error ${h.costErrorPct}% must be < 15%`);
+			assert.ok(Math.abs(h.simHitPct - h.actualHitPct) < 5, `${h.sessionId}: sim hit ${h.simHitPct}% must track actual ${h.actualHitPct}% within 5pp`);
 			assert.ok(h.simHitPct > 80, `${h.sessionId}: sim cache hit ${h.simHitPct}% should track high actual hit`);
 		}
 	});

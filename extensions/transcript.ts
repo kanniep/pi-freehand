@@ -1002,6 +1002,35 @@ export class TranscriptManager {
 	}
 
 	/**
+	 * Track per-entry recall counts (access-frequency signal, cf. TokenPilot's
+	 * ingestion gate: content recalled >=2x is "pinned" — folds must preserve it).
+	 * Pruned to the top 200 counts once past 400 tracked entries.
+	 */
+	private trackRecalls(ids: number[]): void {
+		const counts = (this.meta.recallCounts ??= {});
+		for (const id of ids) {
+			const key = String(id);
+			counts[key] = (counts[key] ?? 0) + 1;
+		}
+		const keys = Object.keys(counts);
+		if (keys.length > 400) {
+			for (const k of keys.sort((a, b) => (counts[a] ?? 0) - (counts[b] ?? 0)).slice(0, keys.length - 200)) {
+				delete counts[k];
+			}
+		}
+	}
+
+	/** Entry IDs recalled >= minCount times ("pinned": folds must preserve them). */
+	public pinnedEntryIds(minCount = 2): number[] {
+		const counts = this.meta.recallCounts;
+		if (!counts) return [];
+		return Object.entries(counts)
+			.filter(([, c]) => c >= minCount)
+			.map(([k]) => Number(k))
+			.sort((a, b) => a - b);
+	}
+
+	/**
 	 * Losslessly recall original raw message records from the append-only transcript.jsonl
 	 * log by entry ID span [startId, endId], even after arbitrary rounds of compaction.
 	 * Optional `grep` filters matching lines (±1 context line); `maxChars` bounds output.
@@ -1076,6 +1105,8 @@ export class TranscriptManager {
 			const roleTag = rec.toolName ? `${rec.role}:${rec.toolName}` : rec.role;
 			blocks.push(`=== #${rec.id} [${roleTag}] ===\n${body}`);
 		}
+
+		if (matchedIds.length > 0) this.trackRecalls(matchedIds);
 
 		if (blocks.length === 0) {
 			const note = pattern

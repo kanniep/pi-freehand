@@ -322,4 +322,41 @@ describe("TranscriptManager (append-only JSONL + range replacement)", () => {
 		assert.equal(merged.length, 4);
 		assert.equal((merged[3] as UserMessage).content, "[m] t1 ctx 500 tot 500/50 0.1m\n\nPrompt 2");
 	});
+
+	it("tracks recall counts and pins entries recalled >=2x across restarts", () => {
+		const root = makeTempDir();
+		try {
+			const mgr = new TranscriptManager({ sessionDir: join(root, "s-recall"), cwd: root });
+			mgr.appendMessages([
+				makeUser("Initial task", 1000),
+				makeAssistantToolCall("call_1", "grep x", 2000),
+				makeToolResult("call_1", "payload-alpha", 3000),
+			]);
+			mgr.markAccepted();
+
+			// One recall: counts reach 1, nothing pinned yet.
+			const r1 = mgr.recallEntries(0, 2);
+			assert.deepEqual(r1.matchedIds, [0, 1, 2]);
+			assert.deepEqual(mgr.pinnedEntryIds(), []);
+
+			// Second recall: all three pinned (>=2x).
+			mgr.recallEntries(0, 2);
+			assert.deepEqual(mgr.pinnedEntryIds(), [0, 1, 2]);
+
+			// Narrow recall bumps only the target entry.
+			mgr.recallEntries(2, 2);
+			assert.equal(mgr.meta.recallCounts?.["2"], 3);
+			assert.equal(mgr.meta.recallCounts?.["0"], 2);
+
+			// Counts persist through save + load (restart survival).
+			mgr.saveState();
+			const mgr2 = new TranscriptManager({ sessionDir: join(root, "s-recall"), cwd: root });
+			assert.equal(mgr2.loadExistingState(), true);
+			assert.deepEqual(mgr2.pinnedEntryIds(), [0, 1, 2]);
+			mgr2.recallEntries(0, 0);
+			assert.equal(mgr2.meta.recallCounts?.["0"], 3);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 });

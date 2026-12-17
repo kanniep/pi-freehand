@@ -26,6 +26,8 @@ export interface SawtoothMeta {
 	sourceWatermark: number;
 	nextEntryId: number;
 	editedPending: boolean;
+	/** Per-entry recall counts (access-frequency signal; pinned at >=2). */
+	recallCounts?: Record<string, number>;
 }
 
 export interface TranscriptEditEvent {
@@ -64,6 +66,7 @@ export function createInitialMeta(contextWindow: number | null = null, nowMs = D
 		sourceWatermark: 0,
 		nextEntryId: 0,
 		editedPending: false,
+		recallCounts: {},
 	};
 }
 

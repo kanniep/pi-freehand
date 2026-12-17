@@ -825,6 +825,17 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 						? ` (${Math.round(((staged.charsAfter - staged.charsBefore) / staged.charsBefore) * 100)}% chars, ~${formatCompactTokens(estimateTokensFromChars(Math.max(0, staged.charsBefore - staged.charsAfter)))} tok saved)`
 						: "";
 				let responseText = `Staged compaction ${rangeDesc}: ${staged.entriesBefore}->${staged.entriesAfter} entries${deltaPct}; applies next turn.`;
+				// Access-frequency pinning (cf. TokenPilot): entries recalled >=2x must
+				// survive the fold — tell the curator to preserve them verbatim.
+				const pinned = m.pinnedEntryIds();
+				if (pinned.length > 0) {
+					const inFold = pinned.filter((id) =>
+						staged.edits.some((e) => id >= e.appliedRange[0]! && id <= e.appliedRange[1]!),
+					);
+					if (inFold.length > 0) {
+						responseText += `\n\u26a0 pinned (recalled >=2x): ${inFold.map((id) => `#${id}`).join(", ")} — preserve their content verbatim in the summary.`;
+					}
+				}
 				// Below-gate break-even advisory: accept the fold, but flag nibbles that
 				// fail Yang Eq. 2 (R* > 15t) and point at the sawtooth alternative.
 				const ratioNow = getContextFillRatio(m.meta);

@@ -36,7 +36,10 @@
     "check": "npm run typecheck && npm test",
     "report": "bun scripts/report.ts",
     "bench": "bun scripts/bench.ts",
-    "sim": "bun scripts/sim.ts"
+    "sim": "bun scripts/sim.ts",
+    "ab": "bun scripts/ab/runner.ts",
+    "ab:dry": "bun scripts/ab/runner.ts --dry-run",
+    "ab:analyze": "bun scripts/ab/analyze.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",

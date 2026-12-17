@@ -24,6 +24,11 @@ import {
 	type TranscriptEditEvent,
 	type TranscriptRevertEvent,
 } from "./meter.ts";
+import {
+	buildStructuralStub,
+	extractRawEntryText,
+	STRUCTURAL_STUB_MIN_CHARS,
+} from "./structural-stub.ts";
 
 const IMAGE_TOKENS_EST = 1_500;
 const IMAGE_MAX_BYTES = 4_000_000;
@@ -283,7 +288,7 @@ function unwrapSingleText(content: unknown): unknown {
 		: content;
 }
 
-function measureTextAndImages(messages: AgentMessage[]): { chars: number; images: number } {
+export function measureTextAndImages(messages: AgentMessage[]): { chars: number; images: number } {
 	let images = 0;
 	const stripped = messages.map((msg) => {
 		const c = (msg as { content?: unknown }).content;
@@ -425,7 +430,7 @@ function serializeRecord(rec: TranscriptLogRecord): string {
 	return JSON.stringify(obj);
 }
 
-function decomposeMessage(id: number, message: AgentMessage): { record: TranscriptMessageRecord; sidecar: StoredSidecar } {
+export function decomposeMessage(id: number, message: AgentMessage): { record: TranscriptMessageRecord; sidecar: StoredSidecar } {
 	const raw = message as unknown as Record<string, unknown>;
 	const ts = typeof raw.timestamp === "number" ? raw.timestamp : Date.now();
 
@@ -594,7 +599,19 @@ function parseRawObject(raw: unknown, fallbackId: number): TranscriptLogRecord {
 	return { kind: "message", id, ...extractMessageFields(raw, "user"), role: typeof raw.role === "string" ? raw.role : "user" };
 }
 
-function attachTrailerToToolResult(tr: ToolResultMessage, trailer: string): ToolResultMessage {
+/** True when a legacy v1 session directory already has persisted shadow edits in .state/state.json. */
+export function hasLegacyShadowEdits(sessionDir: string): boolean {
+	const statePath = join(sessionDir, ".state", "state.json");
+	if (!existsSync(statePath)) return false;
+	try {
+		const parsed = JSON.parse(readFileSync(statePath, "utf8")) as { meta?: { transcriptEdits?: number } };
+		return typeof parsed.meta?.transcriptEdits === "number" && parsed.meta.transcriptEdits > 0;
+	} catch {
+		return false;
+	}
+}
+
+export function attachTrailerToToolResult(tr: ToolResultMessage, trailer: string): ToolResultMessage {
 	const blocks = [...tr.content];
 	const last = blocks[blocks.length - 1];
 	if (last?.type === "text" && !last.textSignature) {
@@ -914,9 +931,24 @@ export class TranscriptManager {
 		const active = this.materialize(currentRecords, activeModel);
 
 		const resolved = inputs.map((input) => {
-			const trimmed = input.summary?.trim();
-			const hasSummary = Boolean(trimmed && trimmed.length > 0);
+			let trimmed = input.summary?.trim();
 			const singleIdx = input.start === input.end ? active.findIndex((e) => e.id === input.start) : -1;
+			const singleEntry = singleIdx >= 0 ? active[singleIdx]! : null;
+			let autoStubbed = false;
+			if (singleEntry && singleEntry.record.role === "toolResult") {
+				const rawText = extractRawEntryText(singleEntry.record.content);
+				const wantsAuto =
+					trimmed === "auto" || ((!trimmed || trimmed.length === 0) && rawText.length >= STRUCTURAL_STUB_MIN_CHARS);
+				if (wantsAuto) {
+					trimmed = buildStructuralStub(rawText, {
+						id: singleEntry.id,
+						toolName: singleEntry.record.toolName,
+						isError: singleEntry.record.isError,
+					});
+					autoStubbed = true;
+				}
+			}
+			const hasSummary = Boolean(trimmed && trimmed.length > 0);
 			const inPlaceToolTrim = singleIdx >= 0 && active[singleIdx]!.record.role === "toolResult" && hasSummary;
 			const span = resolveSnappedSpan(active, input.start, input.end, { preserveExact: inPlaceToolTrim });
 			if (!span) {
@@ -927,7 +959,7 @@ export class TranscriptManager {
 			const charsAfter = hasSummary
 				? measureTextAndImages([{ role: "user", content: trimmed!, timestamp: 0 }]).chars
 				: 0;
-			if (hasSummary && charsAfter > charsBefore && charsAfter - charsBefore > 200) {
+			if (hasSummary && !autoStubbed && charsAfter > charsBefore && charsAfter - charsBefore > 200) {
 				throw new Error(
 					`compaction [${input.start},${input.end}] grew replaced span (${charsBefore} -> ${charsAfter} chars); pass a shorter summary or widen [start, end]`,
 				);

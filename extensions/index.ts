@@ -20,7 +20,14 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+	type ExtensionAPI,
+	type ExtensionContext,
+	type TurnEndEvent,
+	getAgentDir,
+} from "@earendil-works/pi-coding-agent";
+
+type ReadonlySessionManager = ExtensionContext["sessionManager"];
 import { Type } from "typebox";
 import {
 	formatCompactTokens,
@@ -33,7 +40,30 @@ import {
 	type TranscriptEditEvent,
 	type TranscriptRevertEvent,
 } from "./meter.ts";
-import { type ActiveEntry, type CompactionPatchInput, TranscriptManager } from "./transcript.ts";
+import {
+	hasNativeBranchEdits,
+	NATIVE_METER_CUSTOM_TYPE,
+	NativeSessionBridge,
+} from "./session-bridge.ts";
+import {
+	buildStructuralStub,
+	STRUCTURAL_OUTLIER_CHARS,
+	STRUCTURAL_STUB_MIN_CHARS,
+} from "./structural-stub.ts";
+import {
+	type ActiveEntry,
+	type CompactionPatchInput,
+	hasLegacyShadowEdits,
+	TranscriptManager,
+} from "./transcript.ts";
+
+export {
+	buildStructuralStub,
+	hasNativeBranchEdits,
+	NativeSessionBridge,
+	STRUCTURAL_OUTLIER_CHARS,
+	STRUCTURAL_STUB_MIN_CHARS,
+};
 
 const EDIT_ENTRY_TYPE = "sawtooth-edit";
 const REVERT_ENTRY_TYPE = "sawtooth-revert";
@@ -411,10 +441,14 @@ export function planSurgicalCuration(
 				rebuildSuffix <= MAX_TAIL_SURGICAL_REBUILD_TOKENS &&
 				rStar <= MAX_TAIL_SURGICAL_BREAKEVEN_TURNS
 			) {
+				const fmtOutlier = (o: SurgicalOutputCandidate): string =>
+					o.estTokens * 4 >= STRUCTURAL_OUTLIER_CHARS
+						? `{replaces:[${o.id}, ${o.id}]}`
+						: `{replaces:[${o.id}, ${o.id}], summary:"..."}`;
 				const callArg =
 					swept.length === 1
-						? `{replaces:[${swept[0]!.id}, ${swept[0]!.id}], summary:"..."}`
-						: `{edits:[${swept.map((o) => `{replaces:[${o.id}, ${o.id}], summary:"..."}`).join(", ")}]}`;
+						? fmtOutlier(swept[0]!)
+						: `{edits:[${swept.map(fmtOutlier).join(", ")}]}`;
 				tailCandidates.push({
 					callArg,
 					netSaved,
@@ -664,7 +698,7 @@ export function isCompactingToolCall(toolName: string, input: unknown): boolean 
 export function buildTranscriptSection(transcriptPath: string): string {
 	return [
 		"Working-memory budget: target <=15% of window (shown in [m] as ctx X/Y-bud). Prefix edits invalidate cache after the edit point:",
-		"- Tail-surgical: trim recent bulky tool outputs ([id,id]) near the tail (keeps prefix cached). Sawtooth fold: when history accumulates across the prefix, fold completed work up to the hot tail in one batch — never nibble early turns with a long tail below them.",
+		"- Tail-surgical: trim recent bulky tool outputs ([id,id]; omit summary for 0-tok structural stub) near the tail (keeps prefix cached). Sawtooth fold: when history accumulates across the prefix, fold completed work up to the hot tail in one batch — never nibble early turns with a long tail below them.",
 		"- Summaries must keep 4 anchors: file paths/symbols, decisions/findings, verified test/exit status, and next step. Raw entries stay archived on disk; recall losslessly anytime via compact_context({recall:[start,end], grep?}).",
 		"- At ! (>=15%), prepend await tools.compact_context(...) in your next codemode call (0 extra turns); after 3 uncurated turns >=15% (or >=20% !!), non-curating calls pause.",
 		`Backing log (JSONL, integer "id" per line): ${transcriptPath}`,
@@ -742,7 +776,7 @@ const SingleEditSchema = Type.Object({
 	}),
 	summary: Type.Optional(
 		Type.String({
-			description: "Concise replacement summary retaining paths/symbols, decisions, verified status, next step. Omit to drop.",
+			description: "Concise replacement summary retaining paths/symbols, decisions, verified status, next step. Omit on single [id,id] bulky toolResult for 0-token structural stub; omit on [start,end] span to drop.",
 		}),
 	),
 });
@@ -792,8 +826,29 @@ const CompactContextParams = Type.Object({
 	),
 });
 
+type SawtoothBackend = NativeSessionBridge | TranscriptManager;
+
+function isNativeBridge(b: SawtoothBackend): b is NativeSessionBridge {
+	return "isNativeV2" in b && b.isNativeV2 === true;
+}
+
+function supportsNativeSessionBridge(ctx: ExtensionContext, sessionDir: string): boolean {
+	const sm = ctx.sessionManager as Partial<ReadonlySessionManager> | undefined;
+	if (!sm || typeof sm.getEntry !== "function" || typeof sm.getLeafId !== "function" || typeof sm.buildSessionProjection !== "function") {
+		return false;
+	}
+	const proj = sm.buildSessionProjection();
+	if (!proj || !Array.isArray(proj.entries)) {
+		return false;
+	}
+	if (hasLegacyShadowEdits(sessionDir) && !hasNativeBranchEdits(sm.getBranch?.() ?? [])) {
+		return false;
+	}
+	return true;
+}
+
 export default function sawtoothExtension(pi: ExtensionAPI): void {
-	let manager: TranscriptManager | null = null;
+	let manager: SawtoothBackend | null = null;
 	let stagedThisTurn = false;
 	let turnsOverSoftBudget = 0;
 	let graceUntilTurn: number | null = null;
@@ -820,17 +875,35 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		graceUntilTurn = currentTurn + POST_EDIT_GRACE_TURNS;
 	}
 
-	function ensureManager(ctx: ExtensionContext, loadFromDisk = false): TranscriptManager {
+	function ensureManager(ctx: ExtensionContext, loadFromDisk = false): SawtoothBackend {
 		const sessionDir = getSessionDir(ctx.sessionManager.getSessionId() || "ephemeral");
-		if (!manager || manager.sessionDir !== sessionDir) {
-			manager = new TranscriptManager({
-				sessionDir,
+		const wantNative = supportsNativeSessionBridge(ctx, sessionDir);
+		if (!manager || manager.sessionDir !== sessionDir || isNativeBridge(manager) !== wantNative) {
+			if (wantNative) {
+				manager = new NativeSessionBridge({
+					sessionManager: ctx.sessionManager,
+					sessionDir,
+					cwd: ctx.cwd,
+					contextWindow: ctx.model?.contextWindow ?? null,
+				});
+			} else {
+				const tm = new TranscriptManager({
+					sessionDir,
+					cwd: ctx.cwd,
+					contextWindow: ctx.model?.contextWindow ?? null,
+				});
+				if (!loadFromDisk || !tm.loadExistingState(ctx.model)) {
+					tm.resetFromMessages(getBranchMessages(ctx));
+				}
+				manager = tm;
+			}
+		} else if (isNativeBridge(manager)) {
+			manager.configure({
+				sessionManager: ctx.sessionManager,
 				cwd: ctx.cwd,
 				contextWindow: ctx.model?.contextWindow ?? null,
 			});
-			if (!loadFromDisk || !manager.loadExistingState(ctx.model)) {
-				manager.resetFromMessages(getBranchMessages(ctx));
-			}
+			manager.syncFromSession(ctx.sessionManager, ctx.model);
 		} else {
 			manager.configure({ cwd: ctx.cwd, contextWindow: ctx.model?.contextWindow ?? null });
 		}
@@ -1037,28 +1110,40 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", () => {
-		manager?.saveState();
+		if (manager && !isNativeBridge(manager)) manager.saveState();
 		manager = null;
 		resetGateState();
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
 		resetGateState();
-		ensureManager(ctx).resetFromMessages(getBranchMessages(ctx));
+		const m = ensureManager(ctx);
+		if (isNativeBridge(m)) {
+			m.discardStaged();
+			m.syncFromSession(ctx.sessionManager, ctx.model);
+		} else {
+			m.resetFromMessages(getBranchMessages(ctx));
+		}
 	});
 
 	pi.on("model_select", (event) => {
 		pendingModelSwitchFreeFold = true;
 		manager?.configure({ contextWindow: event.model.contextWindow });
-		manager?.saveState();
+		if (manager && !isNativeBridge(manager)) manager.saveState();
 	});
 
 	pi.on("session_compact", (_event, ctx) => {
 		if (!manager) return;
 		resetGateState();
-		manager.resetFromMessages(getBranchMessages(ctx));
-		manager.queueNote("[m] compacted; transcript resynced");
-		manager.saveState();
+		if (isNativeBridge(manager)) {
+			manager.discardStaged();
+			manager.syncFromSession(ctx.sessionManager, ctx.model);
+			manager.queueNote("[m] compacted; transcript resynced");
+		} else {
+			manager.resetFromMessages(getBranchMessages(ctx));
+			manager.queueNote("[m] compacted; transcript resynced");
+			manager.saveState();
+		}
 	});
 
 	// ---- Prompt: append one byte-stable section; no prompt replacement ------------------ //
@@ -1075,6 +1160,12 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	pi.on("context", (event, ctx) => {
 		const m = ensureManager(ctx);
+		if (isNativeBridge(m)) {
+			// In v2 native mode, SessionManager.buildSessionProjection() already owns
+			// all committed context_edit and compaction entries natively.
+			m.syncFromSession(ctx.sessionManager, ctx.model);
+			return;
+		}
 		const editCheck = m.detectAndApplyEdits(ctx.model);
 		if (editCheck.applied) {
 			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
@@ -1092,48 +1183,135 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	pi.on("turn_end", (event, ctx) => {
 		const hadStagedEdit = stagedThisTurn;
 		stagedThisTurn = false;
-		if (!manager || event.message.role !== "assistant") return;
+		const currentManager = manager ?? ensureManager(ctx);
+		if (event.message.role !== "assistant") return;
 		const assistant = event.message as AssistantMessage;
 
+		if (isNativeBridge(currentManager)) {
+			const canEmitBoundary = Array.isArray((event as Partial<TurnEndEvent>).entries);
+			if (assistant.stopReason === "error") {
+				currentManager.discardStaged();
+				return;
+			}
+			if (assistant.stopReason === "aborted") {
+				currentManager.discardStaged();
+				if (canEmitBoundary) {
+					return {
+						entries: [
+							...event.entries,
+							{
+								type: "custom_message",
+								customType: NATIVE_METER_CUSTOM_TYPE,
+								content: "[m] turn interrupted by user",
+								display: false,
+							},
+						],
+					};
+				}
+				return;
+			}
+
+			recordTurnUsage(currentManager.meta, assistant.usage, ctx.model?.contextWindow ?? null);
+			const { activeEntries, appliedEdit } = currentManager.prepareTurnEnd(ctx.model);
+			if (appliedEdit) {
+				recordSuccessfulCuration(currentManager.meta.turn);
+				const ratioAfter = getContextFillRatio(currentManager.meta);
+				lastGateRecovery = ratioAfter !== null ? { turn: currentManager.meta.turn, ratioAfter } : null;
+				opportunisticNotices = 0;
+			}
+
+			const ratio = getContextFillRatio(currentManager.meta);
+			const overSoft = ratio !== null && ratio >= SOFT_BUDGET_RATIO;
+			if (!overSoft) {
+				turnsOverSoftBudget = 0;
+			} else if (!appliedEdit && !hadStagedEdit) {
+				turnsOverSoftBudget += 1;
+			}
+
+			const firstId = activeEntries[0]?.id ?? 0;
+			const lastId = activeEntries[activeEntries.length - 1]?.id ?? firstId;
+			const ctxTok = currentManager.meta.contextEstimate ?? currentManager.meta.lastContextTokens;
+			const targetTok = Math.round((currentManager.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
+			const excessTok = Math.max(4_000, ctxTok - targetTok);
+			const penaltyFactor = computeCachePenaltyFactor(ctx.model);
+			const coldCache =
+				pendingModelSwitchFreeFold ||
+				(ctxTok >= 30_000 && currentManager.meta.lastCacheReadTokens < ctxTok * 0.5);
+			pendingModelSwitchFreeFold = false;
+			const plan = overSoft ? planSurgicalCuration(activeEntries, excessTok, { penaltyFactor }) : null;
+			let statusLine = formatMeterWithFill(currentManager.meta, {
+				idSpan: [firstId, lastId],
+				nudge: overSoft,
+				turnsOverSoftBudget,
+				landmarks: plan?.landmarks,
+				suggestedCallArg: plan?.suggestedCallArg,
+				escalationNote: overSoft
+					? (buildGateEscalationNote(lastGateRecovery, currentManager.meta.turn) ?? undefined)
+					: undefined,
+			});
+			if (!overSoft && ratio !== null && ratio >= SOFT_BUDGET_RATIO * 0.5) {
+				const oppPlan = planSurgicalCuration(activeEntries, excessTok, { penaltyFactor });
+				const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
+				const note = buildOpportunisticNote(oppPlan, bulkyTotal, opportunisticNotices + 1, {
+					coldCache,
+					cacheDiscount: computeEffectiveCacheDiscount(ctx.model),
+				});
+				if (note) {
+					opportunisticNotices += 1;
+					statusLine += "\n" + note;
+				}
+			} else {
+				opportunisticNotices = 0;
+			}
+
+			const drafts = currentManager.finalizeTurnEnd(event, statusLine, appliedEdit);
+			if (canEmitBoundary && drafts.length > 0) {
+				return { entries: [...event.entries, ...drafts] };
+			}
+			return;
+		}
+
+		const legacy = currentManager;
+
 		if (assistant.stopReason === "error") {
-			manager.markSourceMessageSkipped(assistant);
-			for (const tr of event.toolResults) manager.markSourceMessageSkipped(tr);
-			if (manager.meta.editedPending) {
+			legacy.markSourceMessageSkipped(assistant);
+			for (const tr of event.toolResults) legacy.markSourceMessageSkipped(tr);
+			if (legacy.meta.editedPending) {
 				const reason = assistant.errorMessage ?? "provider rejected edited transcript";
-				const reverted = manager.revertToLastGood(reason, ctx.model);
+				const reverted = legacy.revertToLastGood(reason, ctx.model);
 				if (reverted) {
 					pi.appendEntry<TranscriptRevertEvent>(REVERT_ENTRY_TYPE, reverted);
 					if (ctx.hasUI) ctx.ui.notify(`pi-sawtooth reverted transcript: ${reason.slice(0, 120)}`, "warning");
 				}
 			}
-			manager.saveState();
+			legacy.saveState();
 			return;
 		}
 
 		if (assistant.stopReason === "aborted") {
-			const editCheck = manager.detectAndApplyEdits(ctx.model);
+			const editCheck = legacy.detectAndApplyEdits(ctx.model);
 			if (editCheck.applied) {
 				pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
-				recordSuccessfulCuration(manager.meta.turn);
+				recordSuccessfulCuration(legacy.meta.turn);
 			}
-			manager.markSourceMessageSkipped(assistant);
-			for (const tr of event.toolResults) manager.markSourceMessageSkipped(tr);
-			manager.queueNote("[m] turn interrupted by user");
-			manager.flushNotes();
-			manager.saveState();
+			legacy.markSourceMessageSkipped(assistant);
+			for (const tr of event.toolResults) legacy.markSourceMessageSkipped(tr);
+			legacy.queueNote("[m] turn interrupted by user");
+			legacy.flushNotes();
+			legacy.saveState();
 			return;
 		}
 
-		recordTurnUsage(manager.meta, assistant.usage, ctx.model?.contextWindow ?? null);
-		manager.markAccepted();
+		recordTurnUsage(legacy.meta, assistant.usage, ctx.model?.contextWindow ?? null);
+		legacy.markAccepted();
 
-		const editCheck = manager.detectAndApplyEdits(ctx.model);
+		const editCheck = legacy.detectAndApplyEdits(ctx.model);
 		if (editCheck.applied) {
 			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
-			recordSuccessfulCuration(manager.meta.turn);
+			recordSuccessfulCuration(legacy.meta.turn);
 		}
 
-		const ratio = getContextFillRatio(manager.meta);
+		const ratio = getContextFillRatio(legacy.meta);
 		const overSoft = ratio !== null && ratio >= SOFT_BUDGET_RATIO;
 		if (!overSoft) {
 			turnsOverSoftBudget = 0;
@@ -1141,23 +1319,23 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			turnsOverSoftBudget += 1;
 		}
 
-		const activeBeforeTurn = manager.getActiveEntries(ctx.model);
-		const firstId = activeBeforeTurn[0]?.id ?? manager.meta.nextEntryId;
-		const lastId = manager.meta.nextEntryId + event.toolResults.length;
-		const ctxTok = manager.meta.contextEstimate ?? manager.meta.lastContextTokens;
-		const targetTok = Math.round((manager.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
+		const activeBeforeTurn = legacy.getActiveEntries(ctx.model);
+		const firstId = activeBeforeTurn[0]?.id ?? legacy.meta.nextEntryId;
+		const lastId = legacy.meta.nextEntryId + event.toolResults.length;
+		const ctxTok = legacy.meta.contextEstimate ?? legacy.meta.lastContextTokens;
+		const targetTok = Math.round((legacy.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
 		const penaltyFactor = computeCachePenaltyFactor(ctx.model);
-		const coldCache = pendingModelSwitchFreeFold || (ctxTok >= 30_000 && manager.meta.lastCacheReadTokens < ctxTok * 0.5);
+		const coldCache = pendingModelSwitchFreeFold || (ctxTok >= 30_000 && legacy.meta.lastCacheReadTokens < ctxTok * 0.5);
 		pendingModelSwitchFreeFold = false;
 		const plan = overSoft ? planSurgicalCuration(activeBeforeTurn, excessTok, { penaltyFactor }) : null;
-		let statusLine = formatMeterWithFill(manager.meta, {
+		let statusLine = formatMeterWithFill(legacy.meta, {
 			idSpan: [firstId, lastId],
 			nudge: overSoft,
 			turnsOverSoftBudget,
 			landmarks: plan?.landmarks,
 			suggestedCallArg: plan?.suggestedCallArg,
-			escalationNote: overSoft ? (buildGateEscalationNote(lastGateRecovery, manager.meta.turn) ?? undefined) : undefined,
+			escalationNote: overSoft ? (buildGateEscalationNote(lastGateRecovery, legacy.meta.turn) ?? undefined) : undefined,
 		});
 		// Below-gate opportunistic nudge: bulky outputs are cheap to fold even under budget,
 		// and cold-cache / model-switch turns make sawtooth folding virtually free (~0 extra bust).
@@ -1175,10 +1353,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		} else {
 			opportunisticNotices = 0;
 		}
-		manager.appendTurn(assistant, event.toolResults, statusLine);
+		legacy.appendTurn(assistant, event.toolResults, statusLine);
 
-		if (!manager.meta.editedPending) manager.markAccepted();
-		manager.saveState();
+		if (!legacy.meta.editedPending) legacy.markAccepted();
+		legacy.saveState();
 	});
 
 	// ---- Command ------------------------------------------------------------------------ //
@@ -1194,9 +1372,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					const active = m.getActiveEntries(ctx.model);
 					const idSpan: [number, number] | null =
 						active.length > 0 ? [active[0]!.id, active[active.length - 1]!.id] : null;
+					const modeTag = isNativeBridge(m) ? "native-v2 (SessionManager DAG)" : "legacy-v1 (shadow JSONL)";
 					ctx.ui.notify(
 						[
-							`Transcript: ${m.transcriptPath}`,
+							`Transcript [${modeTag}]: ${m.transcriptPath}`,
 							`Entries: ${active.length} active (${m.getLogRecordCount()} lines) · edits: ${m.meta.transcriptEdits} · reverts: ${m.meta.transcriptReverts} · turns>=15%: ${turnsOverSoftBudget}/${OVER_BUDGET_GRACE_TURNS}`,
 							`Telemetry: ${formatFullMeterLine(m.meta)}`,
 							`Model meter: ${formatMeterWithFill(m.meta, { idSpan, turnsOverSoftBudget })}`,
@@ -1211,6 +1390,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 						return;
 					}
 					const m = manager ?? ensureManager(ctx);
+					if (isNativeBridge(m)) {
+						ctx.ui.notify("Native v2 stores context_edit nodes directly in the Pi session tree; use compact_context or /tree.", "info");
+						return;
+					}
 					const current = existsSync(m.transcriptPath) ? readFileSync(m.transcriptPath, "utf8") : "";
 					const edited = await ctx.ui.editor(`Edit ${m.transcriptPath}`, current);
 					if (edited === undefined || edited === current) return;
@@ -1228,6 +1411,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				}
 				case "revert": {
 					const m = manager ?? ensureManager(ctx);
+					if (isNativeBridge(m)) {
+						ctx.ui.notify("Native v2 edits are tree nodes in SessionManager; use /tree to branch before an edit.", "info");
+						return;
+					}
 					const reverted = m.revertToLastGood("manual /transcript revert", ctx.model);
 					if (reverted) {
 						pi.appendEntry<TranscriptRevertEvent>(REVERT_ENTRY_TYPE, reverted);
@@ -1239,6 +1426,13 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				}
 				case "reset": {
 					const m = manager ?? ensureManager(ctx);
+					if (isNativeBridge(m)) {
+						m.discardStaged();
+						m.syncFromSession(ctx.sessionManager, ctx.model);
+						resetGateState();
+						ctx.ui.notify(`Resynced native v2 projection (${m.getActiveEntries(ctx.model).length} active entries).`, "info");
+						return;
+					}
 					const branch = getBranchMessages(ctx);
 					m.resetFromMessages(branch);
 					resetGateState();

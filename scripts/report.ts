@@ -24,6 +24,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const AGENT_DIR = join(homedir(), ".pi", "agent");
+const NATIVE_SESSIONS_DIR = join(AGENT_DIR, "sessions");
 const STORES = [
 	{ base: join(AGENT_DIR, "pi-sawtooth", "sessions"), tag: "sawtooth" },
 	{ base: join(AGENT_DIR, "freehand-memory", "sessions"), tag: "legacy" },
@@ -271,14 +272,172 @@ function fmt(n: number | null, suffix = ""): string {
 	return n == null ? "-" : String(n) + suffix;
 }
 
+function scanNativeV2File(filePath: string): SessionReport | null {
+	const raw = readFileSync(filePath, "utf8");
+	if (!raw.includes("pi-sawtooth:meter") && !raw.includes('"type":"context_edit"')) return null;
+	if (!raw.includes("[m] t")) return null;
+
+	let sessionId = "";
+	let edits = 0;
+	let inputTokens = 0;
+	let cacheReadTokens = 0;
+	let costUsd = 0;
+	const meters: MeterSample[] = [];
+	const foldSpans = new Map<string, [number, number]>();
+	const noteEvents: Array<{ turn: number; type: string }> = [];
+	const foldTurns: number[] = [];
+	let lastMeterTurn = 0;
+	let gateHits = 0;
+	let errors = 0;
+	let recallCalls = 0;
+	const errorTools = new Map<string, number>();
+	const errorKinds = new Map<string, number>();
+
+	for (const line of raw.split("\n")) {
+		if (!line) continue;
+		if (!sessionId && line.includes('"type":"session"')) {
+			const mId = /"id":"([^"]+)"/.exec(line);
+			if (mId) sessionId = mId[1]!;
+		}
+		if (line.includes('"customType":"sawtooth-edit"')) edits += 1;
+		if (line.includes('"role":"assistant"') && line.includes('"usage":{')) {
+			try {
+				const rec = JSON.parse(line) as { message?: { usage?: { input?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } } } };
+				const u = rec.message?.usage;
+				if (u) {
+					inputTokens += (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
+					cacheReadTokens += u.cacheRead ?? 0;
+					costUsd += u.cost?.total ?? 0;
+				}
+			} catch {
+				// ignore malformed line
+			}
+		}
+		const isMeterCarrier =
+			line.includes('"type":"context_edit"') || line.includes('"customType":"pi-sawtooth:meter"');
+		if (isMeterCarrier) {
+			const m = METER_RE.exec(line);
+			if (m) {
+				const turn = Number(m[1]);
+				const lastTurn = meters.length > 0 ? meters[meters.length - 1]!.turn : null;
+				if (lastTurn === null || (turn > lastTurn && turn <= lastTurn + 2)) {
+					lastMeterTurn = turn;
+					meters.push({
+						turn,
+						ctx: parseTok(m[4]!),
+						window: parseTok(m[8] ?? m[5]!),
+						pct: m[7] ? Number(m[7]) : m[6] ? Number(m[6]) : null,
+						u: m[10] ? parseTok(m[10]) : 0,
+					});
+				}
+				for (const n of line.matchAll(NOTE_RE)) {
+					if (n.index > m.index) noteEvents.push({ turn, type: n[1]! });
+				}
+			}
+			const e = EDIT_RE.exec(line);
+			if (e) {
+				const span = e[1] + ".." + e[2];
+				if (!foldSpans.has(span)) {
+					foldSpans.set(span, [parseTok(e[5]!), parseTok(e[6]!)]);
+					foldTurns.push(lastMeterTurn + 1);
+				}
+			}
+		}
+		if (line.includes('"role":"toolResult"') && GATE_RE.test(line)) gateHits += 1;
+		if (line.includes('"name":"compact_context"') && line.includes('"recall"')) recallCalls += 1;
+		if (line.includes('"isError":true')) {
+			errors += 1;
+			const tn = /"toolName":"([^"]+)"/.exec(line);
+			if (tn) errorTools.set(tn[1]!, (errorTools.get(tn[1]!) ?? 0) + 1);
+			for (const [kind, pat] of ERROR_KINDS) {
+				if (pat.test(line)) {
+					errorKinds.set(kind, (errorKinds.get(kind) ?? 0) + 1);
+					break;
+				}
+			}
+		}
+	}
+	if (meters.length === 0 || !sessionId) return null;
+	const turns = meters[meters.length - 1]!.turn;
+	const ctxNow = meters[meters.length - 1]!.ctx;
+	const window = meters.find((s) => s.window > 0)?.window ?? 0;
+	const budget = Math.round(window * 0.15);
+	const peak = meters.reduce((mx, s) => Math.max(mx, s.ctx), ctxNow);
+	const peakWindow = meters.find((s) => s.ctx === peak && s.window > 0);
+	const recent = meters.slice(-20);
+	const avgU = recent.length > 0 ? Math.round(recent.reduce((s, x) => s + x.u, 0) / recent.length) : null;
+	const cacheHitPct = inputTokens > 0 ? Math.round((cacheReadTokens / inputTokens) * 100) : null;
+	const totalCost = Math.round(costUsd * 1000) / 1000;
+	const noteCounts: Record<string, number> = {};
+	for (const n of noteEvents) noteCounts[n.type] = (noteCounts[n.type] ?? 0) + 1;
+	const notesActed = noteEvents.filter((n) => foldTurns.some((t) => t >= n.turn && t <= n.turn + 6)).length;
+	const classified = Array.from(errorKinds.values()).reduce((s, x) => s + x, 0);
+	const errorKindsStr =
+		classified > 0 || errors > 0
+			? Array.from(errorKinds.entries())
+					.sort((a, b) => b[1] - a[1])
+					.map(([k, c]) => k + " " + String(c))
+					.join(", ") + (errors > classified ? (classified > 0 ? ", " : "") + "other " + String(errors - classified) : "")
+			: "";
+	const anomalies: string[] = [];
+	if (gateHits > 0) anomalies.push("gateHits=" + String(gateHits));
+	if (peakWindow?.pct != null && peakWindow.pct > 20) anomalies.push("peak>" + Math.round(peakWindow.pct) + "%");
+	if (errors > 3) anomalies.push("isError=" + String(errors));
+	return {
+		id: sessionId,
+		store: "native-v2",
+		turns,
+		edits: Math.max(edits, foldSpans.size),
+		reverts: 0,
+		ctxNow,
+		budget,
+		budgetUtilPct: budget > 0 ? Math.round((ctxNow / budget) * 100) : null,
+		pctOfWindowNow: window > 0 ? Math.round((ctxNow / window) * 1000) / 10 : null,
+		peakCtx: peak,
+		pctOfWindowAtPeak: peakWindow?.pct ?? null,
+		cacheHitPct,
+		avgUTurnRecent: avgU,
+		folds: foldSpans.size,
+		charsSavedEst: Array.from(foldSpans.values()).reduce((s, [a, b]) => s + Math.max(0, a - b), 0),
+		totalCost,
+		perTurnCost: turns > 0 ? Math.round((totalCost / turns) * 1000) / 1000 : null,
+		gateHits,
+		noteCounts,
+		notesActed,
+		errors,
+		errorKinds: errorKindsStr,
+		errorTools: Array.from(errorTools.entries()).sort((a, b) => b[1] - a[1]).slice(0, 2).map(([n, c]) => n + " " + String(c)).join(", "),
+		recallCalls,
+		anomalies,
+	};
+}
+
 function main(): void {
 	const asJson = process.argv.includes("--json");
 	const reports: SessionReport[] = [];
+	const seenIds = new Set<string>();
 	for (const store of STORES) {
 		if (!existsSync(store.base)) continue;
 		for (const name of readdirSync(store.base)) {
 			const r = scanSession(join(store.base, name), name, store.tag);
-			if (r) reports.push(r);
+			if (r) {
+				reports.push(r);
+				seenIds.add(r.id);
+			}
+		}
+	}
+	if (existsSync(NATIVE_SESSIONS_DIR)) {
+		for (const sub of readdirSync(NATIVE_SESSIONS_DIR, { withFileTypes: true })) {
+			if (!sub.isDirectory()) continue;
+			const subDir = join(NATIVE_SESSIONS_DIR, sub.name);
+			for (const f of readdirSync(subDir)) {
+				if (!f.endsWith(".jsonl")) continue;
+				const r = scanNativeV2File(join(subDir, f));
+				if (r && !seenIds.has(r.id)) {
+					reports.push(r);
+					seenIds.add(r.id);
+				}
+			}
 		}
 	}
 	reports.sort((a, b) => b.turns - a.turns);

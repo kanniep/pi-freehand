@@ -121,10 +121,12 @@ function rawEntryToMessage(entry: SessionEntry): AgentMessage | null {
 
 /** Check whether a branch already contains native pi-sawtooth v2 boundary entries. */
 export function hasNativeBranchEdits(branch: readonly SessionEntry[]): boolean {
+	// Note: NATIVE_EDIT_CUSTOM_TYPE ("sawtooth-edit") was also appended by legacy v1,
+	// so only match entry types exclusively emitted by native v2.
 	return branch.some(
 		(e) =>
 			e.type === "context_edit" ||
-			(e.type === "custom" && (e.customType === NATIVE_PINS_CUSTOM_TYPE || e.customType === NATIVE_EDIT_CUSTOM_TYPE)) ||
+			(e.type === "custom" && e.customType === NATIVE_PINS_CUSTOM_TYPE) ||
 			(e.type === "custom_message" && e.customType === NATIVE_METER_CUSTOM_TYPE),
 	);
 }
@@ -293,7 +295,19 @@ export class NativeSessionBridge {
 			const src = pe.sourceEntry;
 			let intId: number | undefined;
 			if (src.type === "compaction") {
-				intId = 0;
+				let firstKeptIntId: number | undefined;
+				for (const other of projection.entries) {
+					if (other.sourceEntry.id === src.id || !other.messages || other.messages.length === 0) continue;
+					const candidate = this.intIdBySessionId.get(other.sourceEntry.id);
+					if (candidate !== undefined) {
+						firstKeptIntId = candidate;
+						break;
+					}
+				}
+				intId =
+					firstKeptIntId !== undefined
+						? Math.max(0, firstKeptIntId - 1)
+						: (this.intIdBySessionId.get(src.id) ?? 0);
 			} else {
 				intId = this.intIdBySessionId.get(src.id);
 			}
@@ -338,10 +352,11 @@ export class NativeSessionBridge {
 					tokensBefore: 0,
 					timestamp: Date.now(),
 				} as unknown as AgentMessage;
-				const { record } = decomposeMessage(0, compMsg);
+				const compId = tail[0] !== undefined ? Math.max(0, tail[0].id - 1) : 0;
+				const { record } = decomposeMessage(compId, compMsg);
 				list = [
 					{
-						id: 0,
+						id: compId,
 						record,
 						message: compMsg,
 						sessionEntryId: "__staged_compaction__",
@@ -710,8 +725,14 @@ export class NativeSessionBridge {
 			const itemsBefore = this.pendingBatches[0]!.entriesBefore;
 			const itemsAfter = activeAfter.length;
 
+			const calibratedBefore =
+				this.meta.lastContextTokens > 0 ? this.meta.lastContextTokens : estBefore;
+			const calibratedAfter =
+				this.meta.lastContextTokens > 0 && estBefore > 0
+					? Math.round(this.meta.lastContextTokens * (estAfter / estBefore))
+					: estAfter;
 			this.meta.transcriptEdits += 1;
-			this.meta.contextEstimate = estAfter;
+			this.meta.contextEstimate = calibratedAfter;
 
 			const ranges = this.pendingBatches.flatMap((b) => b.ranges);
 			const spanTag =
@@ -719,7 +740,7 @@ export class NativeSessionBridge {
 					? ` [${ranges.map(([a, b]) => (a === b ? `${a}` : `${a}..${b}`)).join(",")}]`
 					: "";
 			this.queueNote(
-				`[m] edit${spanTag}: ${itemsBefore}->${itemsAfter} (~${formatCompactTokens(estBefore)}->~${formatCompactTokens(estAfter)})`,
+				`[m] edit${spanTag}: ${itemsBefore}->${itemsAfter} (~${formatCompactTokens(calibratedBefore)}->~${formatCompactTokens(calibratedAfter)})`,
 			);
 
 			appliedEdit = {
@@ -727,11 +748,13 @@ export class NativeSessionBridge {
 				ranges,
 				itemsBefore,
 				itemsAfter,
-				tokensBefore: estBefore,
-				tokensAfterEst: estAfter,
+				tokensBefore: calibratedBefore,
+				tokensAfterEst: calibratedAfter,
 				addedImages: Math.max(0, afterStats.images - beforeStats.images),
 			};
-		} else {
+		} else if (this.meta.lastContextTokens === 0) {
+			// Only estimate from chars before the first provider usage arrives; once recordTurnUsage
+			// has exact provider tokens, leave contextEstimate === null so chars/4 never inflates ctx.
 			const afterStats = measureTextAndImages(activeAfter.map((e) => e.message));
 			this.meta.contextEstimate = estimateTokensFromChars(afterStats.chars) + afterStats.images * 1_200;
 		}

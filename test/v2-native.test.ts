@@ -161,8 +161,17 @@ function createRealNativeHarness(cwd: string) {
 		cmd: string,
 		toolOutput: string,
 		beforeFinishTurn?: () => Promise<void>,
+		usageOverride?: { input?: number; cacheRead?: number },
 	) {
 		const aMsg = makeAssistantToolCallMsg(callId, cmd);
+		if (usageOverride) {
+			aMsg.usage = {
+				...aMsg.usage,
+				input: usageOverride.input ?? aMsg.usage.input,
+				cacheRead: usageOverride.cacheRead ?? aMsg.usage.cacheRead,
+				totalTokens: (usageOverride.input ?? aMsg.usage.input) + (usageOverride.cacheRead ?? aMsg.usage.cacheRead) + aMsg.usage.output,
+			};
+		}
 		const trMsg = makeToolResultMsg(callId, toolOutput);
 		const aId = sm.appendMessage(aMsg);
 		const trId = sm.appendMessage(trMsg);
@@ -475,6 +484,41 @@ describe("pi-sawtooth v2 Native Pi 1.10 SessionManager DAG integration", () => {
 			);
 			assert.ok(hasAssistantCall, "in-flight assistant toolCall must survive mid-turn compaction");
 			assert.ok(hasPairedToolResult, "in-flight toolResult must remain paired with assistant toolCall");
+		} finally {
+			if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevDir;
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves exact provider lastContextTokens on normal turns, keeps monotonic idSpan after native compaction, and ignores v1 sawtooth-edit entries in hasNativeBranchEdits", async () => {
+		const root = mkdtempSync(join(tmpdir(), "sawtooth-v2-calibration-"));
+		const prevDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+		try {
+			const h = createRealNativeHarness(root);
+			// Legacy v1 appended customType="sawtooth-edit"; hasNativeBranchEdits must NOT treat that alone as native v2!
+			h.sm.appendCustomEntry("sawtooth-edit", { mode: "append", ranges: [[0, 3]] });
+			const { hasNativeBranchEdits } = await import("../extensions/session-bridge.ts");
+			assert.equal(hasNativeBranchEdits(h.sm.getBranch()), false);
+
+			await h.emit("session_start", { type: "session_start", reason: "startup" });
+			h.sm.appendMessage(makeUserMsg("Old turn 1"));
+			await h.runToolTurn("c_old1", "read", "X".repeat(16_000), undefined, { input: 2_000, cacheRead: 20_000 });
+			const keptUserId = h.sm.appendMessage(makeUserMsg("Kept turn 2"));
+			await h.runToolTurn("c_kept2", "read", "Y".repeat(20_000), undefined, { input: 1_500, cacheRead: 22_000 });
+
+			// Native compaction drops Old turn 1 and keeps from keptUserId onward
+			h.sm.appendCompaction("Native checkpoint summary", keptUserId, 23_500);
+			h.sm.appendMessage(makeUserMsg("Post-compaction turn 3"));
+			// Provider reports exact 18,500 tokens (1,000 + 17,500) even though raw chars/4 would differ
+			await h.runToolTurn("c_post3", "ls", "Z".repeat(40_000), undefined, { input: 1_000, cacheRead: 17_500 });
+
+			const projectedText = JSON.stringify(h.sm.buildSessionProjection().messages);
+			// Exact provider 18.5k (no ~ estimate override!) and monotonic post-compaction span (#2..8, not #0..8)
+			assert.match(projectedText, /ctx 18\.5k\/157k-bud/);
+			assert.doesNotMatch(projectedText, /#0\.\./);
+			assert.equal(hasNativeBranchEdits(h.sm.getBranch()), true);
 		} finally {
 			if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevDir;

@@ -282,6 +282,7 @@ function scanNativeV2File(filePath: string): SessionReport | null {
 	let inputTokens = 0;
 	let cacheReadTokens = 0;
 	let costUsd = 0;
+	let lastProviderCtx = 0;
 	const meters: MeterSample[] = [];
 	const foldSpans = new Map<string, [number, number]>();
 	const noteEvents: Array<{ turn: number; type: string }> = [];
@@ -305,7 +306,9 @@ function scanNativeV2File(filePath: string): SessionReport | null {
 				const rec = JSON.parse(line) as { message?: { usage?: { input?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } } } };
 				const u = rec.message?.usage;
 				if (u) {
-					inputTokens += (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
+					const callCtx = (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
+					if (callCtx > 0) lastProviderCtx = callCtx;
+					inputTokens += callCtx;
 					cacheReadTokens += u.cacheRead ?? 0;
 					costUsd += u.cost?.total ?? 0;
 				}
@@ -316,7 +319,8 @@ function scanNativeV2File(filePath: string): SessionReport | null {
 		const isMeterCarrier =
 			line.includes('"type":"context_edit"') || line.includes('"customType":"pi-sawtooth:meter"');
 		if (isMeterCarrier) {
-			const m = METER_RE.exec(line);
+			const allM = Array.from(line.matchAll(new RegExp(METER_RE.source, "g")));
+			const m = allM.length > 0 ? allM[allM.length - 1]! : null;
 			if (m) {
 				const turn = Number(m[1]);
 				const lastTurn = meters.length > 0 ? meters[meters.length - 1]!.turn : null;
@@ -359,7 +363,7 @@ function scanNativeV2File(filePath: string): SessionReport | null {
 	}
 	if (meters.length === 0 || !sessionId) return null;
 	const turns = meters[meters.length - 1]!.turn;
-	const ctxNow = meters[meters.length - 1]!.ctx;
+	const ctxNow = lastProviderCtx > 0 ? lastProviderCtx : meters[meters.length - 1]!.ctx;
 	const window = meters.find((s) => s.window > 0)?.window ?? 0;
 	const budget = Math.round(window * 0.15);
 	const peak = meters.reduce((mx, s) => Math.max(mx, s.ctx), ctxNow);
@@ -414,16 +418,12 @@ function scanNativeV2File(filePath: string): SessionReport | null {
 
 function main(): void {
 	const asJson = process.argv.includes("--json");
-	const reports: SessionReport[] = [];
-	const seenIds = new Set<string>();
+	const byId = new Map<string, SessionReport>();
 	for (const store of STORES) {
 		if (!existsSync(store.base)) continue;
 		for (const name of readdirSync(store.base)) {
 			const r = scanSession(join(store.base, name), name, store.tag);
-			if (r) {
-				reports.push(r);
-				seenIds.add(r.id);
-			}
+			if (r) byId.set(r.id, r);
 		}
 	}
 	if (existsSync(NATIVE_SESSIONS_DIR)) {
@@ -433,13 +433,24 @@ function main(): void {
 			for (const f of readdirSync(subDir)) {
 				if (!f.endsWith(".jsonl")) continue;
 				const r = scanNativeV2File(join(subDir, f));
-				if (r && !seenIds.has(r.id)) {
-					reports.push(r);
-					seenIds.add(r.id);
+				if (!r) continue;
+				const prev = byId.get(r.id);
+				if (!prev) {
+					byId.set(r.id, r);
+				} else if (r.turns >= prev.turns) {
+					byId.set(r.id, {
+						...r,
+						store: "v1->v2",
+						folds: Math.max(r.folds, prev.folds + r.folds),
+						charsSavedEst: prev.charsSavedEst + r.charsSavedEst,
+						peakCtx: Math.max(prev.peakCtx, r.peakCtx),
+						pctOfWindowAtPeak: Math.max(prev.pctOfWindowAtPeak ?? 0, r.pctOfWindowAtPeak ?? 0) || null,
+					});
 				}
 			}
 		}
 	}
+	const reports: SessionReport[] = Array.from(byId.values());
 	reports.sort((a, b) => b.turns - a.turns);
 
 	if (asJson) {

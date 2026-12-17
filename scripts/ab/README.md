@@ -53,6 +53,22 @@ Carbon 1M + >157k-token tasks => each live block ingests ~160k+ tokens across ma
 Expect ~\$1-3 per block; 30 blocks x 2 arms ~ \$60-180. Pilot ONE block first (--seeds 1
 --tasks fee-migration) to measure real per-block cost before committing to a full run.
 
+## Live pilot findings (gemini-4-carbon, 1M window)
+Three single-block pilots on shape-marathon (40-module signature migration, ~195k tok fuel):
+- **Shipped 15% budget (157k):** agent peaks ~20-25k via selective reads + codemode offloading.
+  0 compaction events; sawtooth inert; cost delta +/-5% (noise). The budget is never reached.
+- **Forced 1.2% budget (--soft-budget 0.012 = 12.6k):** sawtooth folds (1 compact_context call),
+  cache hit drops 74%->44%, cost **+16%** vs baseline. Folding a SMALL cached prefix breaks cache
+  reuse (cacheRead is 0.075x) and forces re-fetch at full input price => net negative.
+
+**Conclusion:** sawtooth savings are regime-specific. They require accumulated context large enough
+that retention cache-read cost exceeds fold+refetch cost (the sim's synthetic 240-turn regime).
+Real agents on 1M windows keep context lean (~20-25k) and never reach that regime on typical tasks,
+so the sim's large savings are NOT reproduced live. The harness measures this faithfully (real billing).
+
+\`--soft-budget B\` scales soft/post-prune/hard-gate ratios proportionally (default 0.15 unchanged).
+Note: sawtooth folds via the compact_context TOOL, not pi native compaction (compaction_end stays 0).
+
 ## Power
 Sim predicts ~25% savings; paired SD ~30% of mean => ~12-15 blocks minimum for 80% power
 at alpha=0.05. Use **30+ blocks** for tight CIs and per-scenario subgroups.

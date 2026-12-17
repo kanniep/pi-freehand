@@ -30,7 +30,7 @@ const ROOT = join(HERE, "..", "..");
 export interface RunnerOpts {
 	arms: ArmName[]; seeds: number; taskIds: string[]; model: string; thinking: string;
 	shuffleSeed: number; dryRun: boolean; fork?: string; piBin: string; timeoutSec: number;
-	keep: boolean; out: string; runsDir: string; rootDir: string; summaryRatio?: number;
+	keep: boolean; out: string; runsDir: string; rootDir: string; summaryRatio?: number; softBudget?: number;
 }
 
 interface Block { blockId: string; task: TaskDef; seed: number; order: ArmName[] }
@@ -123,7 +123,7 @@ async function runLiveBlockArm(block: Block, arm: ArmName, orderIdx: number, opt
 	const events: any[] = [];
 	const splitter = createJsonlSplitter();
 	let stderr = "";
-	const child = spawn(opts.piBin, args, { cwd: taskDir, env: { ...process.env, ...(opts.summaryRatio != null ? { PI_AB_SUMMARY_RATIO: String(opts.summaryRatio) } : {}) } });
+	const child = spawn(opts.piBin, args, { cwd: taskDir, env: { ...process.env, ...(opts.summaryRatio != null ? { PI_AB_SUMMARY_RATIO: String(opts.summaryRatio) } : {}), ...(opts.softBudget != null ? { PI_AB_SOFT_BUDGET: String(opts.softBudget) } : {}) } });
 	child.stdin?.end();
 	const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* noop */ } }, opts.timeoutSec * 1000);
 	child.stdout.on("data", (chunk: Buffer) => {
@@ -193,6 +193,7 @@ function parseArgs(argv: string[]): RunnerOpts {
 		timeoutSec: Number(get("--timeout", "600")), keep: has("--keep"),
 		out: get("--out", join(HERE, "results.jsonl")), runsDir: get("--runs-dir", join(HERE, "runs")),
 		rootDir: ROOT, summaryRatio: has("--summary-ratio") ? Number(get("--summary-ratio", "0.5")) : undefined,
+		softBudget: has("--soft-budget") ? Number(get("--soft-budget", "0.012")) : undefined,
 	};
 }
 

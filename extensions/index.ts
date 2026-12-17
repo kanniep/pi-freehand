@@ -68,9 +68,13 @@ export {
 const EDIT_ENTRY_TYPE = "sawtooth-edit";
 const REVERT_ENTRY_TYPE = "sawtooth-revert";
 
-export const SOFT_BUDGET_RATIO = 0.15;
-export const TARGET_POST_PRUNE_RATIO = 0.11;
-export const HARD_GATE_RATIO = 0.20;
+// Experiment override (PI_AB_SOFT_BUDGET): scales the soft budget AND the coupled
+// post-prune / hard-gate ratios proportionally so fold logic stays consistent.
+// Default (env unset) is identical to the shipped 0.15 / 0.11 / 0.20.
+const SOFT_OVERRIDE = (() => { const v = Number(process.env.PI_AB_SOFT_BUDGET); return Number.isFinite(v) && v > 0 && v < 1 ? v : null; })();
+export const SOFT_BUDGET_RATIO = SOFT_OVERRIDE ?? 0.15;
+export const TARGET_POST_PRUNE_RATIO = SOFT_OVERRIDE != null ? SOFT_OVERRIDE * (0.11 / 0.15) : 0.11;
+export const HARD_GATE_RATIO = SOFT_OVERRIDE != null ? SOFT_OVERRIDE * (0.20 / 0.15) : 0.20;
 export const OVER_BUDGET_GRACE_TURNS = 3;
 
 const PROTECTED_TAIL_CHARS = 96_000; // ~24k tokens Hot Tail (CADOC T_hot) kept raw & untouched

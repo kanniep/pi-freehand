@@ -54,6 +54,11 @@ Expect ~\$1-3 per block; 30 blocks x 2 arms ~ \$60-180. Pilot ONE block first (-
 --tasks fee-migration) to measure real per-block cost before committing to a full run.
 
 ## Live pilot findings (gemini-4-carbon, 1M window)
+**Definitive multi-seed result (5 blocks, shipped 15% budget, shape-marathon):**
+sawtooth mean $0.210 vs baseline $0.202; paired delta **+3.6%, 95% CI [-2.6%, +3.6%]** (spans 0),
+p(D>=0)=0.67; solve rate 100% both arms (non-inferiority OK). **No statistically significant cost
+effect** -- sawtooth is cost-neutral on realistic carbon tasks. Evidence: scripts/ab/results.jsonl.
+
 Three single-block pilots on shape-marathon (40-module signature migration, ~195k tok fuel):
 - **Shipped 15% budget (157k):** agent peaks ~20-25k via selective reads + codemode offloading.
   0 compaction events; sawtooth inert; cost delta +/-5% (noise). The budget is never reached.

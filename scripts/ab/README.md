@@ -137,6 +137,23 @@ at alpha=0.05. Use **30+ blocks** for tight CIs and per-scenario subgroups.
 3. **Observer overhead** — extension meter computation; measured, should be negligible.
 4. **Provider drift** — pin model version + thinking; log retries/503s consistently across arms.
 
+---
+
+## Cross-provider pilot: Alibaba Qwen4-Max (LCP cache geometry, `scripts/ab/results-qwen-pilot.jsonl`)
+
+1 paired block × 3 arms on `alibaba-maas/qwen4-max` (`thinking=medium`, same 22-milestone `platform-evolution` protocol; per-session timeout raised to 4800s — Qwen paces ~2.5 min/milestone):
+
+| Arm | Solved | Milestones | Charters | Cost | Turns | Hit | Peak | Folds | Summ$ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`sawtooth`** | **100%** | **22/22** | **3/3** | **`$2.697`** | **141** | `93.1%` | `108k` | 6 | `$0.000` |
+| `summary-only` | **0%** *(charter fail)* | 22/22 | **2/3** | `$4.249` | 185 | `96.0%` | `177k` | 4 | `$0.428` |
+| `baseline-none` | 100% | 22/22 | 3/3 | `$5.708` | 151 | `98.7%` | `562k` | 0 | `$0.000` |
+
+- **`sawtooth` vs `baseline-none`: `-52.75%`** (`-$3.011`) — larger than Gemini's `-21.81%`: Qwen's uncompacted baseline grew to `562k` tokens (151 turns) paying `$0.075/M` cache rent on the whole mass, while sawtooth capped peak at `108k`.
+- **LCP geometry confirmed live:** 6 sawtooth folds kept `93.1%` cache hit (edits only rebuild the suffix after the edit point — no head-snapshot full wipes).
+- **`summary-only` dropped a standing rule (ConPACT F2):** passed all 22 milestones but violated the SC2 Sandbox/Schema charter injected in M1-M3 — the external summarizer lost the rule during native compaction. `sawtooth`'s 4-anchor handoff summaries retained all 3 charters.
+- n=1 block: directional evidence only (exact sign-flip p needs 5 paired blocks).
+
 ## Fidelity loop
 Run the SAME task instances through sim and live; measure sim error on the counterfactual
 itself, then recalibrate STUB_RECALL_NEED_PROB / PROSE_RETAIN_* from assumed priors to measured.

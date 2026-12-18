@@ -42,6 +42,8 @@ Measured on **real Google Gemini billing** (`gemini-4-neon`, 22-milestone persis
 - **Up to −28% cheaper on partial-prefix caches** (such as Qwen / Claude / OpenAI in multi-turn coding benchmarks) and **−19% cheaper on proxied Gemini** (OpenRouter / LiteLLM).
 - **Zero overhead on short tasks:** On quick 6–9 turn tasks (`~20–25k` tokens), `pi-sawtooth` never triggers (`0` folds) and stays completely out of the way.
 
+**Cross-provider check (Alibaba Qwen4-Max pilot, 1 block):** `pi-sawtooth` `$2.70` vs No Compaction `$5.71` (**−52.8%**) vs Built-in Compaction `$4.25` (**−36.6%**) — and Built-in Compaction **forgot one of the 3 standing rules** given in Milestone 1–3 (external summarizer dropped it during compaction), while `pi-sawtooth` remembered all 3.
+
 ---
 
 ## Techniques We Use (Plain English)

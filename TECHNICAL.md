@@ -178,6 +178,23 @@ This pilot uncovered Gemini's **head-snapshot cache geometry**: every `[id,id]` 
 
 ---
 
+### 3.4 Cross-Provider Pilot — Alibaba Qwen4-Max (LCP Cache Geometry, `scripts/ab/results-qwen-pilot.jsonl`)
+
+1 paired block × 3 arms on `alibaba-maas/qwen4-max` (`thinking=medium`, identical 22-milestone protocol, per-session timeout 4800s at Qwen's ~2.5 min/milestone pace):
+
+| Arm | Solved | Milestones | Charters | Cost | Turns | Cache Hit | Peak Ctx | Folds | Summarizer $ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`sawtooth`** | **100%** | **22/22** | **3/3** | **`$2.697`** | **141** | `93.1%` | `108k` | 6 | `$0.000` |
+| `summary-only` *(Pi native @ 15%)* | **0%** *(charter fail)* | 22/22 | **2/3** | `$4.249` | 185 | `96.0%` | `177k` | 4 | `$0.428` |
+| `baseline-none` | 100% | 22/22 | 3/3 | `$5.708` | 151 | `98.7%` | `562k` | 0 | `$0.000` |
+
+- **`sawtooth` vs `baseline-none`: `-52.75%` (`-$3.011`)** — larger than Gemini's `-21.81%`. Mechanism: Qwen's uncompacted baseline reached `562k` tokens across 151 turns, paying `$0.075/M` cache rent on the full mass each turn; sawtooth capped peak context at `108k` via 6 batch folds.
+- **LCP geometry confirmed from live billing:** all 6 sawtooth folds preserved `93.1%` aggregate cache hit — mid-prefix edits on Qwen's OpenAI-compatible API only rebuild the suffix after the edit point (unlike Gemini's head-snapshot full reset), exactly as modeled in `KvPrefixCacheSimulator`.
+- **`summary-only` committed a ConPACT F2 information-loss failure:** it passed all 22 milestone contracts but violated the **SC2 Sandbox/Schema standing charter** (injected chat-only in M1-M3, audited behaviorally on M15-M22) — the external summarizer dropped the rule during a native compaction. `sawtooth`'s agent-written 4-anchor handoff summaries retained all 3 charters (`rules=3/3`).
+- Scope: n=1 paired block (directional evidence; exact sign-flip inference requires 5 paired blocks).
+
+---
+
 ## 4. Audit Verification Benchmarks (`Before 33172cd` vs. `After 2d7a848`)
 
 ### 4.1 Simulator Hindcast Accuracy vs. Real Gemini Invoices (`scripts/sim.ts`)

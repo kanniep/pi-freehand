@@ -1,6 +1,6 @@
 # Context management for long-horizon coding agents — research map
 
-Deep-research map of every technique and paper we could find (2023–Dec 2026) on managing agent context under prefix caching, plus the combination we selected for pi-sawtooth and the live evidence behind it. Companion to `README.md` (implementation) and `scripts/ab/README.md` (A/B harness).
+Deep-research map of every technique and paper we could find (2023–Dec 2026) on managing agent context under prefix caching, plus the combination we selected for pi-sawtooth and the live evidence behind it. Companion to `README.md` (overview), `TECHNICAL.md` (formal architecture, cache-economics proofs, and benchmark specification), and `scripts/ab/README.md` (live A/B harness).
 
 ---
 

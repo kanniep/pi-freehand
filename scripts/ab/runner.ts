@@ -28,7 +28,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
 
 export interface RunnerOpts {
-	arms: ArmName[]; seeds: number; taskIds: string[]; model: string; thinking: string;
+	arms: ArmName[]; seeds: number; seedOffset: number; taskIds: string[]; model: string; thinking: string;
 	shuffleSeed: number; dryRun: boolean; fork?: string; piBin: string; timeoutSec: number;
 	keep: boolean; out: string; runsDir: string; rootDir: string; summaryRatio?: number; softBudget?: number;
 	milestoneGapSec?: number; gapEvery?: number; concurrency?: number;
@@ -45,7 +45,7 @@ function buildBlocks(opts: RunnerOpts): Block[] {
 	const blocks: Block[] = [];
 	let bi = 0;
 	for (const task of tasks) {
-		for (let s = 0; s < opts.seeds; s++) {
+		for (let s = opts.seedOffset; s < opts.seedOffset + opts.seeds; s++) {
 			const rng = createRng(opts.shuffleSeed + bi * 7919);
 			blocks.push({ blockId: task.id + "#" + s, task, seed: s, order: shuffled(opts.arms, rng) });
 			bi++;
@@ -471,7 +471,7 @@ function parseArgs(argv: string[]): RunnerOpts {
 	const seeds = Math.max(1, Number(get("--seeds", "3")));
 	const taskIds = get("--tasks", "platform-evolution").split(",").map((s) => s.trim()).filter(Boolean);
 	return {
-		arms: arms.length ? arms : ["baseline-none", "sawtooth"], seeds, taskIds,
+		arms: arms.length ? arms : ["baseline-none", "sawtooth"], seeds, taskIds, seedOffset: Math.max(0, Number(get("--seed-offset", "0"))),
 		model: get("--model", process.env.PI_AB_MODEL ?? "gemini-4-neon"), thinking: get("--thinking", "medium"),
 		shuffleSeed: Number(get("--shuffle-seed", "1337")), dryRun: has("--dry-run"),
 		fork: has("--fork") ? get("--fork", "") : undefined, piBin: get("--pi", "pi"),

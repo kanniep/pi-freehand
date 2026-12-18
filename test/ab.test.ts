@@ -164,7 +164,7 @@ describe("A/B dry-run end-to-end pipeline", () => {
 		const dir = mkdtempSync(join(tmpdir(), "ab-dry-"));
 		const out = join(dir, "results.jsonl");
 		try {
-			const results = await runExperiment({ arms: ["baseline-none", "sawtooth"], seeds: 2, taskIds: ["all"], model: "mock", thinking: "off", shuffleSeed: 1337, dryRun: true, piBin: "pi", timeoutSec: 10, keep: false, out, runsDir: join(dir, "runs"), rootDir: process.cwd() });
+			const results = await runExperiment({ arms: ["baseline-none", "sawtooth"], seeds: 2, seedOffset: 0, taskIds: ["all"], model: "mock", thinking: "off", shuffleSeed: 1337, dryRun: true, piBin: "pi", timeoutSec: 10, keep: false, out, runsDir: join(dir, "runs"), rootDir: process.cwd() });
 			assert.equal(results.length, TASKS.length * 2 * 2);
 			assert.ok(existsSync(out));
 			const lines = readFileSync(out, "utf8").split("\n").filter(Boolean);

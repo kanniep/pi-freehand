@@ -39,8 +39,8 @@ Every message gets a stable integer `id`. Compaction writes **range-replacement 
 ### 2. Cache-optimal two-regime planner (`planSurgicalCuration`)
 Picks the cheaper of two modes on every over-budget turn:
 
-- **Regime 1 — `tail-surgical`**: when 1–3 bulky outlier `toolResult`s (`≥3k` tokens each) or the single latest completed subtask sit near the tail, trims from that tail anchor (sweeping later bulky outputs into the same batch at zero extra cache break) while keeping **≥55%** of context cached. Chosen only if it clears **≥80%** of the excess with $S_{\text{after}} \le 38\text{k}$ and $R^* \le 15$ turns.
-- **Regime 2 — `sawtooth-fold`**: when bloat spans the prefix so that reaching back would invalidate $>38\text{k}$ of suffix anyway (the "early-head nibble" trap), folds `[foldStart..hotTailCutoff]` in **one batch** ($R^* \approx 2$ turns), keeping leading `[Condensed …]` summaries cached and the **~24k-token Hot Tail** verbatim. If stacked leading summaries exceed **18k tokens**, they are rolled up from `#0` in the same fold (AgentFold multi-scale).
+- **Regime 1 — `tail-surgical`** *(LCP / breakpoint prefix caches)*: when 1–3 bulky outlier `toolResult`s (`≥3k` tokens each) or the single latest completed subtask sit near the tail, trims from that tail anchor (sweeping later bulky outputs into the same batch at zero extra cache break) while keeping **≥55%** of context cached. Chosen only if it clears **≥80%** of the excess with $S_{\text{after}} \le 38\text{k}$ and $R^* \le 15$ turns.
+- **Regime 2 — `sawtooth-fold`**: when bloat spans the prefix—or on **head-snapshot implicit caches** (e.g. Google Gemini, where *any* mutation behind the prompt head resets `cacheRead` to static `system + tools`)—folds `[foldStart..hotTailCutoff]` in **one batch** at `≥15%` (or on a cold-cache TTL miss) and suppresses warm below-budget `[id,id]` nibbles. Runtime telemetry (`observedHeadSnapshotCache`) also auto-detects head-snapshot invalidation on unknown providers after a single edit.
 
 ### 3. Lossless recall
 Because the transcript is append-only, every compacted summary carries an archive card:
@@ -108,13 +108,35 @@ pi update --extensions   # pull latest
 
 Reload **before** the current session crosses 15% so the two-regime planner is active at the next compaction.
 
+## Live A/B evaluation (real provider billing)
+
+End-to-end randomized paired-block experiments (`scripts/ab/`) measure causal cost per solved session on real provider billing with isolated `pi` processes and black-box outcome grading:
+
+### Regime A — Short single-prompt worker tasks (`shape-marathon`, 40-module refactor, `gemini-4-carbon` 1M)
+- **5 paired blocks at shipped 15% (`157k`) budget (`scripts/ab/results.jsonl`):** Agents offload bulk inspection/edits via `codemode` and finish in 6–9 turns at `~20–25k` peak context (<2.5% of window). `0` folds trigger; `sawtooth` is cost-neutral (`$0.210` vs `$0.202`, paired delta `+3.6%`, 95% CI `[-2.6%, +3.6%]`, `p = 0.67`, 100% solve). Forcing premature folds at 1.2% (`--soft-budget 0.012`) hurts cost by `+15.9%` because only ~3 turns remain after the cache break.
+
+### Regime B — Long multi-milestone persistent sessions (`platform-evolution`, 22 milestones/session, `gemini-4-neon` `medium`)
+Persistent `pi --mode rpc` sessions across 22 sequential FinTech gateway milestones (~90–105 turns, `~306k` uncompacted peak context, `builtin:codemode` enabled), graded via StaminaBench black-box contract checks + 3 M1–M3 chat-only ConPACT compliance charters audited on M15–M22:
+
+| Arm (5 paired blocks = 110 milestones/arm) | Solve | Milestones | ConPACT Rules | Mean Cost | Mean Turns | Cache Hit | Peak Ctx | Folds | Re-reads | Summarizer $ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`sawtooth` (head-snapshot aware)** | **100%** | **110/110** | **15/15** | **`$4.316`** | **93.8** | **94.34%** | **161.8k** | **1.8** | **1.0** | **`$0.000`** |
+| `summary-only` (Pi native `compact` @ 15%) | 100% | 110/110 | 15/15 | `$5.283` | 102.0 | 93.70% | 166.6k | 2.0 | 1.6 | `$0.455`/run |
+| `baseline-none` (uncompacted) | 100% | 110/110 | 15/15 | `$5.520` | 88.8 | 95.66% | 305.6k | 0.0 | 0.4 | `$0.000` |
+
+- **`sawtooth` vs `baseline-none`:** **`-$1.204` (`-21.81%`)**, 95% cluster-bootstrap CI **`[-$1.705, -$0.847]`**, **`p(D >= 0) = 0`** (won **5/5 blocks**, non-inferiority `OK`). Cuts `cacheRead` rent by `-44%` (`7.48M` vs `13.30M`) and cuts uncached `input` by `-24%` (`452k` vs `594k`) by halving exposure to probabilistic implicit-cache routing evictions.
+- **`sawtooth` vs `summary-only` (same 15% trigger):** **`-$0.967` (`-18.31%`)**, 95% CI **`[-$1.664, -$0.551]`**, **`p(D >= 0) = 0`** (won **5/5 blocks**), with `-8.0%` fewer turns (`93.8` vs `102.0`), `-37.5%` fewer file re-reads, and `$0` summarizer overhead (`summary-only` vs `baseline-none` is only `-4.28%`, 95% CI `[-$0.510, +$0.037]`, `p = 0.08`, non-significant).
+- **Why head-snapshot batch discipline matters:** In an initial 4-arm pilot prior to head-snapshot detection, continuous sliding-window masking (`masking-only`) triggered 41 full-prefix cache wipes (`$13.360`, `+179.3%`) and 15 warm `[id,id]` tail-trims pushed `sawtooth` to `$7.763` (`+62.3%`, `74.4%` hit). Suppressing warm `[id,id]` trims reduced edits from `16 -> 1.8` batch folds and cost from `$7.763 -> $4.316`. Evidence: `scripts/ab/results-neon-5blocks.jsonl`.
+
+---
+
 ## Metrics & benchmarking
 
 **Cross-session KPI report** — authoritative values from each session's `state.json`, decontaminated meter series (assistant records are never scanned; meters must advance consecutively), and fold accounting:
 
 ```bash
-bun run report            # markdown table across all sessions (+ legacy store)
-bun run report -- --json   # machine-readable
+npm run report            # markdown table across all sessions (+ legacy store)
+npm run report -- --json   # machine-readable
 ```
 
 Columns: `turns/edits/rev` (state.json), `ctx` + `bud%` (context vs the 15% budget), `peak` (max ctx, % of window), `hit%` (lifetime cache-read share of input), `u/t` (recent avg uncached per turn), `folds/saved` (deduped `[m] edit` spans, est. chars saved), `$/t`, `gates` (CURATE GATE / hard-gate activations), `anomalies`.
@@ -122,8 +144,8 @@ Columns: `turns/edits/rev` (state.json), `ctx` + `bud%` (context vs the 15% budg
 **CADOC-style replay benchmark** — replays each recorded transcript through counterfactual policies on the identical message stream and prices every LLM call with the prefix-cache cost model (`0.1 * cached + 1.0 * uncached`):
 
 ```bash
-bun run bench              # all sessions: full vs actual vs planner vs immediate vs threshold
-bun run bench -- 01a27a5f  # one session
+npm run bench              # all sessions: full vs actual vs planner vs immediate vs threshold
+npm run bench -- 01a27a5f  # one session
 ```
 
 - `full` — never compact (Full Context baseline)

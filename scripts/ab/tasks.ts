@@ -8,16 +8,36 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { createPlatformEvolutionTask } from "./platform-evolution.ts";
+
+export interface MilestoneDef {
+	id: string;
+	prompt: string;
+	beforePrompt?(dir: string): void;
+	check(dir: string): { success: boolean; detail: string };
+}
+
+export interface TaskAuditResult {
+	success: boolean;
+	detail: string;
+	milestonesPassed: number;
+	milestonesTotal: number;
+	standingRulesPassed: number;
+	standingRulesTotal: number;
+}
+
 export interface TaskDef {
 	id: string;
 	scenario: string;
 	long: boolean;
 	prompt: string;
+	milestones?: MilestoneDef[];
 	setup(dir: string): void;
 	check(dir: string): { success: boolean; detail: string };
+	audit?(dir: string): TaskAuditResult;
 }
 
-function grade(dir: string, script: string): { success: boolean; detail: string } {
+export function grade(dir: string, script: string): { success: boolean; detail: string } {
 	try {
 		const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
 			cwd: dir, encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
@@ -29,7 +49,7 @@ function grade(dir: string, script: string): { success: boolean; detail: string 
 	}
 }
 
-function write(dir: string, rel: string, content: string): void {
+export function write(dir: string, rel: string, content: string): void {
 	const p = join(dir, rel);
 	mkdirSync(join(p, ".."), { recursive: true });
 	writeFileSync(p, content);
@@ -100,6 +120,7 @@ export const TASKS: TaskDef[] = [
 			return grade(dir, script);
 		},
 	},
+	createPlatformEvolutionTask(grade, write),
 ];
 
 export function taskById(id: string): TaskDef | undefined { return TASKS.find((t) => t.id === id); }

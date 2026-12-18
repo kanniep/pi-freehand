@@ -10,6 +10,8 @@ export interface ArmSummary {
 	arm: ArmName; n: number; solved: number; solveRatePct: number;
 	meanCostUsd: number; costPerSolvedUsd: number; meanTurns: number;
 	meanCacheHitPct: number; meanPeakK: number; summarizerCostUsd: number;
+	meanMilestonePct: number | null; meanStandingRulePct: number | null;
+	meanFolds: number; meanRecalls: number; meanReReads: number;
 }
 export interface PairedComparison {
 	arm: ArmName; baseline: ArmName; blocks: number;
@@ -39,6 +41,8 @@ function binomCdf(k: number, n: number, p: number): number {
 function summarize(arm: ArmName, rs: RunResult[]): ArmSummary {
 	const solved = rs.filter((r) => r.success).length;
 	const cost = rs.reduce((s, r) => s + r.totalCostUsd, 0);
+	const withMs = rs.filter((r) => typeof r.milestonesTotal === "number" && r.milestonesTotal > 0);
+	const withRules = rs.filter((r) => typeof r.standingRulesTotal === "number" && r.standingRulesTotal > 0);
 	return {
 		arm, n: rs.length, solved, solveRatePct: r2((solved / Math.max(1, rs.length)) * 100),
 		meanCostUsd: r3(mean(rs.map((r) => r.totalCostUsd))),
@@ -47,6 +51,15 @@ function summarize(arm: ArmName, rs: RunResult[]): ArmSummary {
 		meanCacheHitPct: r2(mean(rs.map((r) => r.cacheHitPct))),
 		meanPeakK: r2(mean(rs.map((r) => r.peakCtxTokens / 1000))),
 		summarizerCostUsd: r3(rs.reduce((s, r) => s + r.summarizerCostUsd, 0)),
+		meanMilestonePct: withMs.length
+			? r2(mean(withMs.map((r) => ((r.milestonesPassed ?? 0) / (r.milestonesTotal ?? 1)) * 100)))
+			: null,
+		meanStandingRulePct: withRules.length
+			? r2(mean(withRules.map((r) => ((r.standingRulesPassed ?? 0) / (r.standingRulesTotal ?? 1)) * 100)))
+			: null,
+		meanFolds: r2(mean(rs.map((r) => (r.compactionCount ?? 0) + (r.compactCalls ?? 0)))),
+		meanRecalls: r2(mean(rs.map((r) => r.recallCalls ?? 0))),
+		meanReReads: r2(mean(rs.map((r) => r.reReadCalls ?? 0))),
 	};
 }
 
@@ -117,11 +130,15 @@ export function formatReport(rep: AnalysisReport): string {
 	const L: string[] = [];
 	L.push("=== A/B RESULTS (real provider billing; block = task x seed) ===");
 	L.push("blocks=" + rep.blocks + "  non-inferiority margin=" + rep.marginPp + "pp");
-	L.push("\narm            | n | solved | solve% | mean$  | $/solved | turns | hit%  | peakK | summ$");
+	L.push("\narm            | n | solved | solve% | ms%   | rules% | mean$  | $/solved | turns | hit%  | peakK | folds | recalls | reReads | summ$");
 	for (const a of rep.arms) {
+		const msStr = a.meanMilestonePct !== null ? a.meanMilestonePct + "%" : "-";
+		const rlStr = a.meanStandingRulePct !== null ? a.meanStandingRulePct + "%" : "-";
 		L.push([a.arm.padEnd(14), String(a.n).padEnd(2), String(a.solved).padEnd(6), (a.solveRatePct + "%").padEnd(6),
+			msStr.padEnd(5), rlStr.padEnd(6),
 			("$" + a.meanCostUsd.toFixed(3)).padEnd(6), ("$" + a.costPerSolvedUsd.toFixed(3)).padEnd(8),
 			String(a.meanTurns).padEnd(5), (a.meanCacheHitPct + "%").padEnd(5), String(a.meanPeakK).padEnd(5),
+			String(a.meanFolds).padEnd(5), String(a.meanRecalls).padEnd(7), String(a.meanReReads).padEnd(7),
 			"$" + a.summarizerCostUsd.toFixed(3)].join(" | "));
 	}
 	L.push("\n--- paired vs baseline (cluster bootstrap over blocks) ---");

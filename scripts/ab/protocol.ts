@@ -52,12 +52,17 @@ export interface RunResult {
 	retries: number; aborted: boolean;
 	success: boolean; successDetail: string;
 	rawEventsFile: string | null;
+	milestonesPassed?: number; milestonesTotal?: number;
+	standingRulesPassed?: number; standingRulesTotal?: number;
+	compactCalls?: number; recallCalls?: number; reReadCalls?: number;
 }
 
 export interface AggregateMeta {
 	taskId: string; seed: number; arm: ArmName; blockId: string; orderIdx: number;
 	model: string; thinking: string; startedAt: number; rawEventsFile: string | null;
 	success: boolean; successDetail: string;
+	milestonesPassed?: number; milestonesTotal?: number;
+	standingRulesPassed?: number; standingRulesTotal?: number;
 }
 
 /** mulberry32 seeded PRNG (deterministic across arms/blocks). */
@@ -142,6 +147,8 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 	let sessionId: string | null = null;
 	let sessionFile: string | null = null;
 	let turns = 0, toolCalls = 0, toolErrors = 0, retries = 0, aborted = false;
+	let compactCalls = 0, recallCalls = 0, reReadCalls = 0;
+	const seenReads = new Set<string>();
 	let endedAt = meta.startedAt;
 	let pendingReason = "threshold";
 
@@ -165,6 +172,17 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 				break;
 			}
 			case "turn_end": turns++; break;
+			case "tool_execution_start": {
+				if (ev.toolName === "compact_context") {
+					if (Array.isArray(ev.args?.recall)) recallCalls++;
+					else compactCalls++;
+				} else if (ev.toolName === "read" && typeof ev.args?.path === "string") {
+					const norm = ev.args.path.replace(/^\.\//, "") + "#" + String(ev.args.offset ?? 1);
+					if (seenReads.has(norm)) reReadCalls++;
+					else seenReads.add(norm);
+				}
+				break;
+			}
 			case "tool_execution_end": toolCalls++; if (ev.isError) toolErrors++; break;
 			case "compaction_start": pendingReason = typeof ev.reason === "string" ? ev.reason : "threshold"; break;
 			case "compaction_end": {
@@ -206,5 +224,8 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 		cacheHitPct, peakCtxTokens: peak,
 		compactions, compactionCount, summarizerCostUsd: Math.round(summarizerCostUsd * 1e6) / 1e6,
 		retries, aborted, success: meta.success, successDetail: meta.successDetail, rawEventsFile: meta.rawEventsFile,
+		milestonesPassed: meta.milestonesPassed, milestonesTotal: meta.milestonesTotal,
+		standingRulesPassed: meta.standingRulesPassed, standingRulesTotal: meta.standingRulesTotal,
+		compactCalls, recallCalls, reReadCalls,
 	};
 }

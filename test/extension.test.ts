@@ -24,12 +24,14 @@ import sawtoothExtension, {
 	buildGateEscalationNote,
 	buildOpportunisticNote,
 	buildCompactionLandmarks,
+	buildTranscriptSection,
 	computeBreakEvenTurns,
 	computeCachePenaltyFactor,
 	computeEffectiveCacheDiscount,
 	computeStagedFoldFacts,
 	formatMeterWithFill,
 	isCompactingToolCall,
+	isHeadSnapshotCacheModel,
 	planSurgicalCuration,
 } from "../extensions/index.ts";
 import { createInitialMeta } from "../extensions/meter.ts";
@@ -699,6 +701,56 @@ describe("break-even advisory & opportunistic nudge", () => {
 		assert.equal(computeCachePenaltyFactor(glm53), 4.38);
 		assert.ok(computeBreakEvenTurns(20_000, 20_000, computeCachePenaltyFactor(glm53)) < 5);
 		assert.equal(computeBreakEvenTurns(20_000, 20_000, computeCachePenaltyFactor(gemini4)), 19);
+	});
+
+	it("head-snapshot implicit KV-cache mode (Google Gemini) disables [id,id] tail-surgical trims and prices full post-fold context", () => {
+		assert.equal(isHeadSnapshotCacheModel({ provider: "google" }), true);
+		assert.equal(isHeadSnapshotCacheModel({ provider: "google-vertex" }), true);
+		assert.equal(isHeadSnapshotCacheModel({ provider: "anthropic" }), false);
+		assert.equal(isHeadSnapshotCacheModel(null), false);
+
+		const staticPrompt = buildTranscriptSection("/tmp/t.jsonl");
+		assert.ok(staticPrompt.includes("do NOT run warm below-budget [id,id] nibbles"), staticPrompt);
+		assert.ok(staticPrompt.includes("standing session rules"), staticPrompt);
+
+		const root = mkdtempSync(join(tmpdir(), "pfmem-hs-"));
+		try {
+			const mgr = new TranscriptManager({ sessionDir: join(root, "s"), cwd: root });
+			const msgs: AgentMessage[] = [
+				{ role: "user", content: "[Condensed prior m1-m3] Core workspace built.", timestamp: 900 },
+			];
+			for (let i = 0; i < 18; i++) {
+				msgs.push({ role: "user", content: `Subtask step ${i}`, timestamp: 1000 + i * 30 });
+				msgs.push(makeAssistantCall(`cp_${i}`, "cargo check", 1010 + i * 30));
+				msgs.push(makeToolRes(`cp_${i}`, "P".repeat(19_000), 1020 + i * 30));
+			}
+			msgs.push({ role: "user", content: "Run full coverage report", timestamp: 2000 });
+			msgs.push(makeAssistantCall("c_cov", "cargo llvm-cov", 2010));
+			msgs.push(makeToolRes("c_cov", "V".repeat(100_000), 2020));
+			for (let i = 0; i < 4; i++) {
+				msgs.push(makeAssistantCall(`ct_${i}`, "cargo test", 2100 + i * 20));
+				msgs.push(makeToolRes(`ct_${i}`, "T".repeat(24_000), 2110 + i * 20));
+			}
+			mgr.appendMessages(msgs);
+			const entries = mgr.getActiveEntries();
+			const covEntry = entries.find((e) => e.record.role === "toolResult" && (e.message as ToolResultMessage).toolCallId === "c_cov")!;
+
+			// Default LCP cache selects tail-surgical on covEntry; head-snapshot cache selects full [0, cut] sawtooth-fold
+			const lcpPlan = planSurgicalCuration(entries, 20_000, { penaltyFactor: 19, headSnapshotCache: false });
+			assert.equal(lcpPlan.regime, "tail-surgical");
+			const hsPlan = planSurgicalCuration(entries, 20_000, { penaltyFactor: 19, headSnapshotCache: true });
+			assert.equal(hsPlan.regime, "sawtooth-fold", JSON.stringify(hsPlan));
+			assert.ok(hsPlan.suggestedCallArg.startsWith("{replaces:[0,"), hsPlan.suggestedCallArg);
+
+			// Staged [id,id] tail-trim on head-snapshot cache prices full remaining prefix (~115k+), triggering break-even advisory
+			const hsNibbleFacts = computeStagedFoldFacts(entries, covEntry.id, 8_500, 19, { headSnapshotCache: true });
+			assert.ok(hsNibbleFacts.suffixRebuildTokens > 100_000, String(hsNibbleFacts.suffixRebuildTokens));
+			assert.ok(hsNibbleFacts.breakEvenTurns > 200, String(hsNibbleFacts.breakEvenTurns));
+			const adv = buildBreakEvenAdvisory(hsNibbleFacts, hsPlan);
+			assert.ok(adv !== null && adv.includes("sawtooth fold"), String(adv));
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });
 

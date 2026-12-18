@@ -31,6 +31,7 @@ export interface RunnerOpts {
 	arms: ArmName[]; seeds: number; taskIds: string[]; model: string; thinking: string;
 	shuffleSeed: number; dryRun: boolean; fork?: string; piBin: string; timeoutSec: number;
 	keep: boolean; out: string; runsDir: string; rootDir: string; summaryRatio?: number; softBudget?: number;
+	milestoneGapSec?: number; gapEvery?: number; concurrency?: number;
 }
 
 interface Block { blockId: string; task: TaskDef; seed: number; order: ArmName[] }
@@ -148,34 +149,318 @@ async function runLiveBlockArm(block: Block, arm: ArmName, orderIdx: number, opt
 	return result;
 }
 
+async function runLiveRpcBlockArm(block: Block, arm: ArmName, orderIdx: number, opts: RunnerOpts): Promise<RunResult> {
+	const milestones = block.task.milestones ?? [];
+	const def = ARMS[arm];
+	const taskDir = mkdtempSync(join(tmpdir(), "ab-rpc-"));
+	block.task.setup(taskDir);
+	const blockDir = join(opts.runsDir, block.blockId.replace(/[^A-Za-z0-9._-]/g, "-"));
+	mkdirSync(blockDir, { recursive: true });
+	const rawFile = join(blockDir, arm + ".jsonl");
+	writeFileSync(rawFile, "");
+	const sessionStore = join(opts.runsDir, "sessions");
+	mkdirSync(sessionStore, { recursive: true });
+	const armExt = def.extensionRelPath ? join(opts.rootDir, def.extensionRelPath) : null;
+
+	const args = [
+		"-ne", "-nc", "-ns", "-np", "--no-themes", "--no-mcp",
+		"-e", "builtin:codemode",
+		"--mode", "rpc",
+		"--model", opts.model,
+		"--thinking", opts.thinking,
+		"--session-dir", sessionStore,
+	];
+	if (armExt) args.push("-e", armExt);
+
+	const startedAt = Date.now();
+	const events: any[] = [];
+	const splitter = createJsonlSplitter();
+	let stderr = "";
+	let childClosed = false;
+	let exitCode = -1;
+	let compactingDepth = 0;
+	const listeners = new Set<(rec: any) => void>();
+
+	const child = spawn(opts.piBin, args, {
+		cwd: taskDir,
+		env: {
+			...process.env,
+			PI_AB_RPC: "1",
+			...(opts.summaryRatio != null ? { PI_AB_SUMMARY_RATIO: String(opts.summaryRatio) } : {}),
+			...(opts.softBudget != null ? { PI_AB_SOFT_BUDGET: String(opts.softBudget) } : {}),
+		},
+	});
+
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		try { child.kill("SIGKILL"); } catch { /* noop */ }
+	}, opts.timeoutSec * 1000);
+
+	const closePromise = new Promise<number>((resolve) => {
+		child.on("close", (c) => {
+			childClosed = true;
+			exitCode = c ?? -1;
+			for (const fn of [...listeners]) fn({ type: "__child_closed__", code: exitCode });
+			resolve(exitCode);
+		});
+		child.on("error", () => {
+			childClosed = true;
+			exitCode = -1;
+			for (const fn of [...listeners]) fn({ type: "__child_closed__", code: -1 });
+			resolve(-1);
+		});
+	});
+
+	child.stdout.on("data", (chunk: Buffer) => {
+		for (const line of splitter.push(chunk)) {
+			appendFileSync(rawFile, line + "\n");
+			try {
+				const rec = JSON.parse(line);
+				if (rec.type === "compaction_start") compactingDepth++;
+				else if (rec.type === "compaction_end") compactingDepth = Math.max(0, compactingDepth - 1);
+				if (rec.type !== "response") events.push(rec);
+				for (const fn of [...listeners]) fn(rec);
+			} catch { /* ignore non-JSON */ }
+		}
+	});
+	child.stderr.on("data", (c: Buffer) => { stderr += c.toString("utf8"); });
+
+	const sendRpc = (cmd: Record<string, unknown>): void => {
+		if (!childClosed && child.stdin && !child.stdin.destroyed) {
+			child.stdin.write(JSON.stringify(cmd) + "\n");
+		}
+	};
+
+	const waitResponse = (id: string, ms = 15_000): Promise<any> =>
+		new Promise((resolve) => {
+			if (childClosed) { resolve(null); return; }
+			const t = setTimeout(() => { listeners.delete(onRec); resolve(null); }, ms);
+			const onRec = (rec: any): void => {
+				if (rec.type === "__child_closed__" || (rec.type === "response" && rec.id === id)) {
+					clearTimeout(t);
+					listeners.delete(onRec);
+					resolve(rec);
+				}
+			};
+			listeners.add(onRec);
+		});
+
+	// Disable native ceiling auto-compaction on non-sawtooth arms so arm mechanisms stay strictly isolated
+	if (arm !== "sawtooth") {
+		const p = waitResponse("init-ac");
+		sendRpc({ id: "init-ac", type: "set_auto_compaction", enabled: false });
+		await p;
+	}
+	// Capture initial session metadata + exact contextWindow via get_state
+	const stP = waitResponse("init-state");
+	sendRpc({ id: "init-state", type: "get_state" });
+	const stRec = await stP;
+	const modelContextWindow: number = stRec?.data?.model?.contextWindow ?? 1_048_576;
+	const summaryRatio = opts.summaryRatio ?? opts.softBudget ?? Number(process.env.PI_AB_SUMMARY_RATIO ?? 0.15);
+	let lastCompactedAtCallIdx = -1;
+	if (stRec?.data?.sessionId) {
+		events.push({ type: "session", id: stRec.data.sessionId, file: stRec.data.sessionFile ?? null, timestamp: Date.now() });
+	}
+
+	const gapSec = opts.milestoneGapSec ?? 0;
+	const gapEvery = Math.max(1, opts.gapEvery ?? 4);
+
+	for (let m = 0; m < milestones.length; m++) {
+		if (childClosed || timedOut) break;
+		if (gapSec > 0 && m > 0 && m % gapEvery === 0) {
+			console.error("  [" + block.blockId + " " + arm + "] sleeping " + gapSec + "s (TTL cliff simulation)...");
+			await new Promise((r) => setTimeout(r, gapSec * 1000));
+		}
+		const ms = milestones[m]!;
+		ms.beforePrompt?.(taskDir);
+		const reqId = "ms-" + (m + 1);
+
+		await new Promise<void>((resolve) => {
+			if (childClosed || timedOut) { resolve(); return; }
+			let settled = false;
+			let finishTimer: ReturnType<typeof setTimeout> | null = null;
+			const tryFinish = (): void => {
+				if (!settled || compactingDepth > 0) return;
+				if (finishTimer) clearTimeout(finishTimer);
+				finishTimer = setTimeout(() => {
+					if (compactingDepth === 0) {
+						listeners.delete(onRec);
+						resolve();
+					}
+				}, 60);
+			};
+			const onRec = (rec: any): void => {
+				if (rec.type === "__child_closed__") {
+					if (finishTimer) clearTimeout(finishTimer);
+					listeners.delete(onRec);
+					resolve();
+					return;
+				}
+				if (rec.type === "response" && rec.id === reqId) {
+					if (rec.success === false || rec.data?.disposition === "handled") {
+						listeners.delete(onRec);
+						resolve();
+						return;
+					}
+				}
+				if (rec.type === "agent_settled") {
+					settled = true;
+					tryFinish();
+				} else if (rec.type === "compaction_end" && settled) {
+					tryFinish();
+				}
+			};
+			listeners.add(onRec);
+			sendRpc({ id: reqId, type: "prompt", message: ms.prompt });
+		});
+
+		const msChk = ms.check(taskDir);
+		const snap = aggregateEvents(events, {
+			taskId: block.task.id, seed: block.seed, arm, blockId: block.blockId, orderIdx,
+			model: opts.model, thinking: opts.thinking, startedAt, rawEventsFile: rawFile,
+			success: msChk.success, successDetail: msChk.detail,
+		});
+		const lastCall = snap.calls[snap.calls.length - 1];
+		const curCtxTokens = lastCall ? (lastCall.usage.input + lastCall.usage.cacheRead + lastCall.usage.cacheWrite) : 0;
+		const curCtxK = (curCtxTokens / 1000).toFixed(1);
+		console.error(
+			"  -> [" + block.blockId + " " + arm + " " + (m + 1) + "/" + milestones.length + " " + ms.id + "] " +
+			"ok=" + msChk.success + " ctx=" + curCtxK + "k peak=" + (snap.peakCtxTokens / 1000).toFixed(1) + "k " +
+			"$" + snap.totalCostUsd.toFixed(3) + " hit=" + snap.cacheHitPct + "% " +
+			"turns=" + snap.turns + " folds=" + ((snap.compactionCount ?? 0) + (snap.compactCalls ?? 0)) +
+			" recalls=" + (snap.recallCalls ?? 0) + " reReads=" + (snap.reReadCalls ?? 0) +
+			(msChk.success ? "" : " err=" + msChk.detail.slice(0, 100))
+		);
+		if (
+			!childClosed && !timedOut &&
+			arm === "summary-only" &&
+			m < milestones.length - 1 &&
+			snap.calls.length > lastCompactedAtCallIdx &&
+			curCtxTokens >= Math.round(modelContextWindow * summaryRatio)
+		) {
+			const cmpId = "cmp-" + (m + 1);
+			const cmpP = waitResponse(cmpId, 120_000);
+			sendRpc({
+				id: cmpId,
+				type: "compact",
+				customInstructions: "Preserve modified file paths, exported public API signatures, and standing system rules.",
+			});
+			const cmpResp = await cmpP;
+			lastCompactedAtCallIdx = snap.calls.length;
+			console.error("  -> [" + block.blockId + " summary-only] threshold compact @" + curCtxK + "k ok=" + Boolean(cmpResp?.success));
+		}
+	}
+
+	try { child.stdin?.end(); } catch { /* noop */ }
+	const killGrace = setTimeout(() => { try { child.kill("SIGTERM"); } catch { /* noop */ } }, 8_000);
+	const killHard = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* noop */ } }, 12_000);
+	await closePromise;
+	clearTimeout(timer);
+	clearTimeout(killGrace);
+	clearTimeout(killHard);
+	for (const line of splitter.flush()) {
+		try {
+			const rec = JSON.parse(line);
+			if (rec.type !== "response") events.push(rec);
+		} catch { /* ignore */ }
+	}
+
+	let success = false;
+	let detail = "";
+	let milestonesPassed: number | undefined;
+	let milestonesTotal: number | undefined;
+	let standingRulesPassed: number | undefined;
+	let standingRulesTotal: number | undefined;
+
+	if (timedOut) {
+		success = false;
+		detail = "timeout/kill (code " + exitCode + ")";
+		if (block.task.audit) {
+			const aud = block.task.audit(taskDir);
+			milestonesPassed = aud.milestonesPassed;
+			milestonesTotal = aud.milestonesTotal;
+			standingRulesPassed = aud.standingRulesPassed;
+			standingRulesTotal = aud.standingRulesTotal;
+			detail += " | " + aud.detail;
+		}
+	} else if (block.task.audit) {
+		const aud = block.task.audit(taskDir);
+		success = aud.success;
+		detail = aud.detail;
+		milestonesPassed = aud.milestonesPassed;
+		milestonesTotal = aud.milestonesTotal;
+		standingRulesPassed = aud.standingRulesPassed;
+		standingRulesTotal = aud.standingRulesTotal;
+	} else {
+		const chk = block.task.check(taskDir);
+		success = chk.success;
+		detail = chk.detail;
+	}
+
+	const result = aggregateEvents(events, {
+		taskId: block.task.id, seed: block.seed, arm, blockId: block.blockId, orderIdx,
+		model: opts.model, thinking: opts.thinking, startedAt, rawEventsFile: rawFile,
+		success, successDetail: detail + (stderr ? " | stderr:" + stderr.slice(-200) : ""),
+		milestonesPassed, milestonesTotal, standingRulesPassed, standingRulesTotal,
+	});
+	if (!opts.keep) rmSync(taskDir, { recursive: true, force: true });
+	return result;
+}
+
 function runDryBlockArm(block: Block, arm: ArmName, orderIdx: number, opts: RunnerOpts, taskIdx: number): RunResult {
 	const events = mockEvents(arm, block.seed, taskIdx);
 	const startedAt = 1_700_000_000_000;
 	const ok = mockSuccess(arm, block.seed);
+	const msTotal = block.task.milestones?.length;
 	return aggregateEvents(events, {
 		taskId: block.task.id, seed: block.seed, arm, blockId: block.blockId, orderIdx,
 		model: opts.model, thinking: opts.thinking, startedAt, rawEventsFile: null,
 		success: ok, successDetail: ok ? "mock-pass" : "mock-fail",
+		...(msTotal ? {
+			milestonesPassed: ok ? msTotal : msTotal - 2,
+			milestonesTotal: msTotal,
+			standingRulesPassed: arm === "summary-only" && !ok ? 1 : 3,
+			standingRulesTotal: 3,
+		} : {}),
 	});
 }
 
 export async function runExperiment(opts: RunnerOpts): Promise<RunResult[]> {
 	const blocks = buildBlocks(opts);
-	const results: RunResult[] = [];
 	const taskIdxOf = new Map(TASKS.map((t, i) => [t.id, i]));
 	mkdirSync(opts.runsDir, { recursive: true });
-	for (const block of blocks) {
+	const runOneBlock = async (block: Block): Promise<RunResult[]> => {
+		const blockOut: RunResult[] = [];
 		for (let oi = 0; oi < block.order.length; oi++) {
 			const arm = block.order[oi]!;
 			const r = opts.dryRun
 				? runDryBlockArm(block, arm, oi, opts, taskIdxOf.get(block.task.id) ?? 0)
-				: await runLiveBlockArm(block, arm, oi, opts);
-			results.push(r);
+				: (block.task.milestones && block.task.milestones.length > 0
+					? await runLiveRpcBlockArm(block, arm, oi, opts)
+					: await runLiveBlockArm(block, arm, oi, opts));
+			blockOut.push(r);
 			appendFileSync(opts.out, JSON.stringify(r) + "\n");
 			if (!opts.dryRun) console.error("[" + block.blockId + " " + arm + "] $" + r.totalCostUsd.toFixed(3) + " turns=" + r.turns + " hit=" + r.cacheHitPct + "% solved=" + r.success);
 		}
+		return blockOut;
+	};
+	const conc = opts.dryRun ? 1 : Math.max(1, opts.concurrency ?? 1);
+	if (conc <= 1 || blocks.length <= 1) {
+		const results: RunResult[] = [];
+		for (const block of blocks) results.push(...(await runOneBlock(block)));
+		return results;
 	}
-	return results;
+	const perBlock: RunResult[][] = new Array(blocks.length);
+	let nextIdx = 0;
+	const workers = Array.from({ length: Math.min(conc, blocks.length) }, async () => {
+		while (nextIdx < blocks.length) {
+			const idx = nextIdx++;
+			perBlock[idx] = await runOneBlock(blocks[idx]!);
+		}
+	});
+	await Promise.all(workers);
+	return perBlock.flat();
 }
 
 function parseArgs(argv: string[]): RunnerOpts {
@@ -184,16 +469,19 @@ function parseArgs(argv: string[]): RunnerOpts {
 	const armsRaw = get("--arms", "baseline-none,sawtooth").split(",").map((s) => s.trim()).filter(Boolean);
 	const arms = armsRaw.filter((a): a is ArmName => (ARM_ORDER as string[]).includes(a));
 	const seeds = Math.max(1, Number(get("--seeds", "3")));
-	const taskIds = get("--tasks", "long").split(",").map((s) => s.trim()).filter(Boolean);
+	const taskIds = get("--tasks", "platform-evolution").split(",").map((s) => s.trim()).filter(Boolean);
 	return {
 		arms: arms.length ? arms : ["baseline-none", "sawtooth"], seeds, taskIds,
-		model: get("--model", process.env.PI_AB_MODEL ?? "gemini-4-carbon"), thinking: get("--thinking", "low"),
+		model: get("--model", process.env.PI_AB_MODEL ?? "gemini-4-neon"), thinking: get("--thinking", "medium"),
 		shuffleSeed: Number(get("--shuffle-seed", "1337")), dryRun: has("--dry-run"),
 		fork: has("--fork") ? get("--fork", "") : undefined, piBin: get("--pi", "pi"),
-		timeoutSec: Number(get("--timeout", "600")), keep: has("--keep"),
+		timeoutSec: Number(get("--timeout", "2400")), keep: has("--keep"),
 		out: get("--out", join(HERE, "results.jsonl")), runsDir: get("--runs-dir", join(HERE, "runs")),
-		rootDir: ROOT, summaryRatio: has("--summary-ratio") ? Number(get("--summary-ratio", "0.5")) : undefined,
+		rootDir: ROOT, summaryRatio: has("--summary-ratio") ? Number(get("--summary-ratio", "0.15")) : undefined,
 		softBudget: has("--soft-budget") ? Number(get("--soft-budget", "0.012")) : undefined,
+		milestoneGapSec: has("--milestone-gap-sec") ? Number(get("--milestone-gap-sec", "0")) : 0,
+		gapEvery: has("--gap-every") ? Number(get("--gap-every", "4")) : 4,
+		concurrency: Math.max(1, Number(get("--concurrency", "1"))),
 	};
 }
 

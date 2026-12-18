@@ -228,11 +228,27 @@ function isAlreadyCondensedSingleSummary(chunk: ActiveEntry[]): boolean {
 }
 
 export interface ModelCostLike {
+	provider?: string;
+	api?: string;
 	cost?: {
 		input?: number;
 		cacheRead?: number;
 		cacheWrite?: number;
 	};
+}
+
+/**
+ * Head-snapshot implicit KV caches (Google Gemini / Vertex / Gemini CLI):
+ * Live provider billing shows ANY mutation behind the previous call's prompt head
+ * collapses `cacheRead` back to static `system + tools` (~2-3k tokens) rather than
+ * partial-matching Longest-Common-Prefix (LCP) up to the edit offset. Every edit
+ * therefore rebuilds the ENTIRE remaining dynamic transcript (`totalToks - netSaved`),
+ * making single-entry `[id,id]` tail trims and warm below-budget nibbles net-negative.
+ */
+export function isHeadSnapshotCacheModel(model?: ModelCostLike | null): boolean {
+	const p = (model?.provider ?? "").toLowerCase();
+	const a = (model?.api ?? "").toLowerCase();
+	return p.startsWith("google") || a.startsWith("google");
 }
 
 const DEFAULT_CACHE_PENALTY_FACTOR = (1 - CACHE_DISCOUNT_RATIO) / CACHE_DISCOUNT_RATIO; // 9x at c = 0.10
@@ -296,9 +312,10 @@ export function computeBreakEvenTurns(
 export function planSurgicalCuration(
 	entries: ActiveEntry[],
 	excessTokens = 25_000,
-	opts?: { penaltyFactor?: number },
+	opts?: { penaltyFactor?: number; headSnapshotCache?: boolean },
 ): SurgicalCurationPlan {
 	const penaltyFactor = opts?.penaltyFactor ?? DEFAULT_CACHE_PENALTY_FACTOR;
+	const headSnapshotCache = Boolean(opts?.headSnapshotCache);
 	if (entries.length === 0) {
 		return {
 			regime: "sawtooth-fold",
@@ -331,7 +348,9 @@ export function planSurgicalCuration(
 		preservedPrefixIdx += 1;
 	}
 	const foldStartIdx =
-		preservedSummaryToks > MAX_PRESERVED_SUMMARY_TOKENS ? 0 : Math.min(preservedPrefixIdx, Math.max(0, curatable.length - 1));
+		headSnapshotCache || preservedSummaryToks > MAX_PRESERVED_SUMMARY_TOKENS
+			? 0
+			: Math.min(preservedPrefixIdx, Math.max(0, curatable.length - 1));
 
 	// 1. Bulky outlier toolResults (>=3k tokens / 12k chars) from foldStartIdx up to entries.length - 4
 	// (protects the latest 2 tool turns raw while allowing in-place [id,id] Tier 0 stubs near the tail
@@ -429,7 +448,7 @@ export function planSurgicalCuration(
 
 	const tailCandidates: CandidateBatch[] = [];
 
-	if (!needsSummaryRollup) {
+	if (!needsSummaryRollup && !headSnapshotCache) {
 		// 3a. Tail-anchored outlier output batches (1-3 bulky dumps): keep >=55% of context cached
 		for (const anchor of allBulkyOutputs) {
 			const preservedPrefix = totalToks - suffixToksFrom(anchor.idx);
@@ -514,10 +533,12 @@ export function planSurgicalCuration(
 		const grossRemoved = suffixToksFrom(foldStartIdx) - suffixToksFrom(cutIdx + 1);
 		const estSummary = Math.min(2_200, Math.max(400, Math.round(grossRemoved * 0.06)));
 		const netSaved = Math.max(1, grossRemoved - estSummary);
-		const rebuildSuffix = suffixToksFrom(cutIdx + 1) + estSummary;
+		const rebuildSuffix = headSnapshotCache
+			? Math.max(0, totalToks - netSaved)
+			: suffixToksFrom(cutIdx + 1) + estSummary;
 		estBreakEvenTurns = computeBreakEvenTurns(netSaved, rebuildSuffix, penaltyFactor);
 		suggestedCallArg = `{replaces:[${startEntry.id}, ${endEntry.id}], summary:"..."}`;
-	} else if (outputs.length > 0) {
+	} else if (outputs.length > 0 && !headSnapshotCache) {
 		regime = "tail-surgical";
 		suggestedCallArg = `{replaces:[${outputs[0]!.id}, ${outputs[0]!.id}], summary:"..."}`;
 	} else {
@@ -571,11 +592,11 @@ export function computeStagedFoldFacts(
 	earliestId: number,
 	netSavedTokens: number,
 	penaltyFactor = DEFAULT_CACHE_PENALTY_FACTOR,
+	opts?: { headSnapshotCache?: boolean },
 ): StagedFoldFacts {
-	const suffixTokens = entries
-		.filter((e) => e.id >= earliestId)
+	const relevantTokens = (opts?.headSnapshotCache ? entries : entries.filter((e) => e.id >= earliestId))
 		.reduce((s, e) => s + estimateTokensFromChars(entryTextPreview(e).chars), 0);
-	const rebuild = Math.max(0, suffixTokens - netSavedTokens);
+	const rebuild = Math.max(0, relevantTokens - netSavedTokens);
 	return {
 		earliestId,
 		netSavedTokens,
@@ -708,9 +729,9 @@ export function isCompactingToolCall(toolName: string, input: unknown): boolean 
  */
 export function buildTranscriptSection(transcriptPath: string): string {
 	return [
-		"Working-memory budget: target <=15% of window (shown in [m] as ctx X/Y-bud). Prefix edits invalidate cache after the edit point:",
-		"- Tail-surgical: trim recent bulky tool outputs ([id,id]; omit summary for 0-tok structural stub) near the tail (keeps prefix cached). Sawtooth fold: when history accumulates across the prefix, fold completed work up to the hot tail in one batch — never nibble early turns with a long tail below them.",
-		"- Summaries must keep 4 anchors: file paths/symbols, decisions/findings, verified test/exit status, and next step. Raw entries stay archived on disk; recall losslessly anytime via compact_context({recall:[start,end], grep?}).",
+		"Working-memory budget: target <=15% of window (shown in [m] as ctx X/Y-bud). Transcript edits invalidate cached prefix state:",
+		"- Sawtooth batch discipline: do NOT run warm below-budget [id,id] nibbles unless [m] explicitly recommends one; wait until >=15% (!) (or a cold-cache free-fold notice) and fold completed prefix work up to the hot tail in ONE batch following [m]'s suggested call.",
+		"- Summaries must keep 4 anchors: file paths/symbols, decisions/findings, verified test/exit status, and next step (including any standing session rules). Raw entries stay archived on disk; recall losslessly anytime via compact_context({recall:[start,end], grep?}).",
 		"- At ! (>=15%), prepend await tools.compact_context(...) in your next codemode call (0 extra turns); after 3 uncurated turns >=15% (or >=20% !!), non-curating calls pause.",
 		`Backing log (JSONL, integer "id" per line): ${transcriptPath}`,
 	].join("\n");
@@ -869,6 +890,13 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let lastCuratedTurn: number | null = null;
 	let opportunisticNotices = 0;
 	let pendingModelSwitchFreeFold = false;
+	let observedHeadSnapshotCache = false;
+	let stagedPreservedPrefixToks = 0;
+	let checkPostEditCacheToks = 0;
+
+	function useHeadSnapshotCache(model?: ModelCostLike | null): boolean {
+		return observedHeadSnapshotCache || isHeadSnapshotCacheModel(model);
+	}
 
 	function resetGateState(): void {
 		stagedThisTurn = false;
@@ -879,6 +907,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		lastGateRecovery = null;
 		lastCuratedTurn = null;
 		pendingModelSwitchFreeFold = false;
+		observedHeadSnapshotCache = false;
+		stagedPreservedPrefixToks = 0;
+		checkPostEditCacheToks = 0;
 	}
 
 	function recordSuccessfulCuration(currentTurn: number): void {
@@ -967,7 +998,12 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			}
 
 			try {
+				const entriesBeforeStage = m.getActiveEntries(ctx.model);
 				const staged = m.stageCompactionPatches(inputs, ctx.model);
+				const earliestStagedId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
+				stagedPreservedPrefixToks = entriesBeforeStage
+					.filter((e) => e.id < earliestStagedId)
+					.reduce((s, e) => s + estimateTokensFromChars(entryTextPreview(e).chars), 0);
 				stagedThisTurn = true;
 				recordSuccessfulCuration(m.meta.turn);
 				const rangeDesc = staged.edits
@@ -999,21 +1035,23 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				// fail Yang Eq. 2 (R* > 15t) and point at the sawtooth alternative.
 				const ratioNow = getContextFillRatio(m.meta);
 				if (ratioNow !== null && ratioNow < SOFT_BUDGET_RATIO) {
-					const activeEntries = m.getActiveEntries(ctx.model);
 					const earliestId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
 					const netSavedTok = estimateTokensFromChars(Math.max(0, staged.charsBefore - staged.charsAfter));
 					const penaltyFactor = computeCachePenaltyFactor(ctx.model);
-					const facts = computeStagedFoldFacts(activeEntries, earliestId, netSavedTok, penaltyFactor);
+					const headSnapshotCache = useHeadSnapshotCache(ctx.model);
+					const facts = computeStagedFoldFacts(entriesBeforeStage, earliestId, netSavedTok, penaltyFactor, {
+						headSnapshotCache,
+					});
 					const advisory = buildBreakEvenAdvisory(
 						facts,
 						planSurgicalCuration(
-							activeEntries,
+							entriesBeforeStage,
 							Math.max(
 								4_000,
 								(m.meta.contextEstimate ?? m.meta.lastContextTokens) -
 									Math.round((m.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO),
 							),
-							{ penaltyFactor },
+							{ penaltyFactor, headSnapshotCache },
 						),
 					);
 					if (advisory) responseText += "\n" + advisory;
@@ -1092,7 +1130,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const budTok = Math.round(winTok * SOFT_BUDGET_RATIO);
 		const targetTok = Math.round(winTok * TARGET_POST_PRUNE_RATIO);
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
-		const plan = planSurgicalCuration(entries, excessTok, { penaltyFactor: computeCachePenaltyFactor(ctx.model) });
+		const plan = planSurgicalCuration(entries, excessTok, {
+			penaltyFactor: computeCachePenaltyFactor(ctx.model),
+			headSnapshotCache: useHeadSnapshotCache(ctx.model),
+		});
 		const escalation = buildGateEscalationNote(lastGateRecovery, m.meta.turn);
 		const pct = formatFillPercent(ratio) ?? ">=15%";
 		const why = overCeiling
@@ -1243,8 +1284,16 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			}
 
 			recordTurnUsage(currentManager.meta, assistant.usage, ctx.model?.contextWindow ?? null);
+			if (checkPostEditCacheToks >= 15_000) {
+				if ((assistant.usage?.cacheRead ?? 0) < checkPostEditCacheToks * 0.25) {
+					observedHeadSnapshotCache = true;
+				}
+				checkPostEditCacheToks = 0;
+			}
 			const { activeEntries, appliedEdit } = currentManager.prepareTurnEnd(ctx.model);
 			if (appliedEdit) {
+				checkPostEditCacheToks = stagedPreservedPrefixToks;
+				stagedPreservedPrefixToks = 0;
 				recordSuccessfulCuration(currentManager.meta.turn);
 				const ratioAfter = getContextFillRatio(currentManager.meta);
 				lastGateRecovery = ratioAfter !== null ? { turn: currentManager.meta.turn, ratioAfter } : null;
@@ -1265,11 +1314,21 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			const targetTok = Math.round((currentManager.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
 			const excessTok = Math.max(4_000, ctxTok - targetTok);
 			const penaltyFactor = computeCachePenaltyFactor(ctx.model);
-			const coldCache = pendingModelSwitchFreeFold;
+			const headSnapshotCache = useHeadSnapshotCache(ctx.model);
+			const postEditCooldown = lastCuratedTurn !== null && currentManager.meta.turn - lastCuratedTurn <= 3;
+			const promptToks = (assistant.usage?.input ?? 0) + (assistant.usage?.cacheRead ?? 0);
+			const naturalColdCacheMiss =
+				!appliedEdit &&
+				!hadStagedEdit &&
+				!postEditCooldown &&
+				promptToks >= 40_000 &&
+				(assistant.usage?.cacheRead ?? 0) < promptToks * 0.25;
+			const coldCache = pendingModelSwitchFreeFold || naturalColdCacheMiss;
 			pendingModelSwitchFreeFold = false;
-			const inPostEditCooldown =
-				!coldCache && lastCuratedTurn !== null && currentManager.meta.turn - lastCuratedTurn <= 3;
-			const plan = overSoft ? planSurgicalCuration(activeEntries, excessTok, { penaltyFactor }) : null;
+			const inPostEditCooldown = !coldCache && postEditCooldown;
+			const plan = overSoft
+				? planSurgicalCuration(activeEntries, excessTok, { penaltyFactor, headSnapshotCache })
+				: null;
 			let statusLine = formatMeterWithFill(currentManager.meta, {
 				idSpan: [firstId, lastId],
 				nudge: overSoft,
@@ -1280,14 +1339,26 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					? (buildGateEscalationNote(lastGateRecovery, currentManager.meta.turn) ?? undefined)
 					: undefined,
 			});
-			if (!overSoft && !inPostEditCooldown && ratio !== null && ratio >= SOFT_BUDGET_RATIO * 0.5) {
+			if (
+				!overSoft &&
+				!inPostEditCooldown &&
+				(!headSnapshotCache || coldCache) &&
+				ratio !== null &&
+				ratio >= SOFT_BUDGET_RATIO * 0.5
+			) {
 				// Probe near-tail Tier 0 / tail-surgical outlier eviction first (sized to 6k single-outlier floor);
 				// fall back to full excessTok sawtooth plan when no cheap tail outlier exists.
-				const surgicalOppPlan = planSurgicalCuration(activeEntries, 6_000, { penaltyFactor });
+				const surgicalOppPlan = planSurgicalCuration(activeEntries, 6_000, {
+					penaltyFactor,
+					headSnapshotCache,
+				});
 				const oppPlan =
 					!coldCache && surgicalOppPlan.regime === "tail-surgical"
 						? surgicalOppPlan
-						: planSurgicalCuration(activeEntries, excessTok, { penaltyFactor: coldCache ? 0 : penaltyFactor });
+						: planSurgicalCuration(activeEntries, excessTok, {
+								penaltyFactor: coldCache ? 0 : penaltyFactor,
+								headSnapshotCache,
+							});
 				const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
 				const note = buildOpportunisticNote(oppPlan, bulkyTotal, opportunisticNotices + 1, {
 					coldCache,
@@ -1363,11 +1434,21 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const targetTok = Math.round((legacy.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
 		const penaltyFactor = computeCachePenaltyFactor(ctx.model);
-		const coldCache = pendingModelSwitchFreeFold;
+		const headSnapshotCache = useHeadSnapshotCache(ctx.model);
+		const postEditCooldown = lastCuratedTurn !== null && legacy.meta.turn - lastCuratedTurn <= 3;
+		const promptToks = (assistant.usage?.input ?? 0) + (assistant.usage?.cacheRead ?? 0);
+		const naturalColdCacheMiss =
+			!editCheck.applied &&
+			!hadStagedEdit &&
+			!postEditCooldown &&
+			promptToks >= 40_000 &&
+			(assistant.usage?.cacheRead ?? 0) < promptToks * 0.25;
+		const coldCache = pendingModelSwitchFreeFold || naturalColdCacheMiss;
 		pendingModelSwitchFreeFold = false;
-		const inPostEditCooldown =
-			!coldCache && lastCuratedTurn !== null && legacy.meta.turn - lastCuratedTurn <= 3;
-		const plan = overSoft ? planSurgicalCuration(activeBeforeTurn, excessTok, { penaltyFactor }) : null;
+		const inPostEditCooldown = !coldCache && postEditCooldown;
+		const plan = overSoft
+			? planSurgicalCuration(activeBeforeTurn, excessTok, { penaltyFactor, headSnapshotCache })
+			: null;
 		let statusLine = formatMeterWithFill(legacy.meta, {
 			idSpan: [firstId, lastId],
 			nudge: overSoft,
@@ -1376,12 +1457,24 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			suggestedCallArg: plan?.suggestedCallArg,
 			escalationNote: overSoft ? (buildGateEscalationNote(lastGateRecovery, legacy.meta.turn) ?? undefined) : undefined,
 		});
-		if (!overSoft && !inPostEditCooldown && ratio !== null && ratio >= SOFT_BUDGET_RATIO * 0.5) {
-			const surgicalOppPlan = planSurgicalCuration(activeBeforeTurn, 6_000, { penaltyFactor });
+		if (
+			!overSoft &&
+			!inPostEditCooldown &&
+			(!headSnapshotCache || coldCache) &&
+			ratio !== null &&
+			ratio >= SOFT_BUDGET_RATIO * 0.5
+		) {
+			const surgicalOppPlan = planSurgicalCuration(activeBeforeTurn, 6_000, {
+				penaltyFactor,
+				headSnapshotCache,
+			});
 			const oppPlan =
 				!coldCache && surgicalOppPlan.regime === "tail-surgical"
 					? surgicalOppPlan
-					: planSurgicalCuration(activeBeforeTurn, excessTok, { penaltyFactor });
+					: planSurgicalCuration(activeBeforeTurn, excessTok, {
+							penaltyFactor: coldCache ? 0 : penaltyFactor,
+							headSnapshotCache,
+						});
 			const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
 			const note = buildOpportunisticNote(oppPlan, bulkyTotal, opportunisticNotices + 1, {
 				coldCache,

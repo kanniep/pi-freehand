@@ -118,12 +118,14 @@ Randomized paired-block A/B on real provider billing (`gemini-4-neon`, 22-milest
 | Arm | Mean cost | vs baseline | Turns | Cache hit | Peak ctx |
 |---|---:|---:|---:|---:|---:|
 | baseline-none (never compact) | $5.520 | — | 88.8 | 95.7% | 305.6k |
-| summary-only (native threshold compaction @15%) | $5.283 | −4.3% (p=0.08, ns) | 102.0 | 93.7% | 166.6k |
-| **sawtooth (self-managed, head-snapshot-aware)** | **$4.316** | **−21.8% (p≈0, 5/5 blocks)** | 93.8 | 94.3% | 161.8k |
+| summary-only (native threshold compaction @15%) | $5.283 | −4.3% (p=0.125, ns) | 102.0 | 93.7% | 166.6k |
+| **sawtooth (self-managed, head-snapshot-aware)** | **$4.316** | **−21.8% (p=0.0313 exact sign-flip, 5/5 blocks)** | 93.8 | 94.3% | 161.8k |
 
 Earlier pilots: masking-only **+179.3%** (41 head-snapshot wipes); sawtooth pre-patch with warm `[id,id]` nibbles **+62.3%**; forced early folds at 1.2% budget **+15.9%**; short single-prompt tasks (6–9 turns, ~20k ctx): compaction never triggers, all policies identical (cost-neutral).
 
 **What the evidence pins down:** on implicit head-snapshot caches, *every* historical edit is a full-prefix rebuild. Therefore: (a) editing context is only net-positive in large-batch, low-frequency folds with many warm turns after; (b) masking/rolling edits are catastrophically wrong; (c) threshold summarization's separate summarizer pass + single big wipe ≈ break-even at best; (d) on short tasks, do nothing.
+
+**Scope & boundary conditions:** Live A/B confirmation ($N = 5$ paired blocks, 110 milestones/arm, exact paired sign-flip $p = 1/32 = 0.0313$) was run on Google Gemini head-snapshot implicit caching; true LCP/breakpoint caches (Anthropic/OpenAI/Qwen) preserve partial prefixes before the edit point and remain suitable for Regime 1 `tail-surgical` trims when $R^* \le 15\text{t}$. In `platform-evolution`, 4-anchor summaries sufficed with `recalls = 0`, so the `recall:[start,end]` safety net is validated primarily via unit/integration and information-loss stress tests rather than frequent live triggers.
 
 ---
 
@@ -134,7 +136,7 @@ Earlier pilots: masking-only **+179.3%** (41 head-snapshot wipes); sawtooth pre-
 ### Already implemented (validated live)
 1. **Byte-stable prompt + tools** (TokenPilot; provider geometry) — static `<transcript>` section, volatile landmarks only in the appended `[m]` tail; 0 prompt mutations.
 2. **Proprioceptive meter** (VISTA/CLM/FreeHand) — `[m]` with ctx/budget/ids/hit/grace; the model sees exactly what the rate-distortion lens says it must: size, recency, budget.
-3. **Cache-geometry-aware trigger** (Yang R*) — fold only at ≥15% budget or on a detected cold-cache window; runtime head-snapshot detection (`observedHeadSnapshotCache`) auto-adapts on unknown providers.
+3. **Cache-geometry-aware trigger** (Yang R*) — fold at ≥15% budget (or after a genuine post-idle TTL miss only when forward-looking $R^* \le 15\text{t}$ holds, avoiding single-turn sunk-cost double busts); proxy-aware Gemini detection + persisted runtime head-snapshot detection (`observedHeadSnapshotCache` in `sawtooth-pins`) survive `/reload` and restarts.
 4. **EOQ batch fold to the Hot Tail** (CADOC) — one `compact_context({replaces:[0, cut]})` per epoch; never warm nibbles (the +62.3% lesson).
 5. **Multi-scale rollup** (AgentFold) — stacked leading summaries rolled up from #0 within the same fold.
 6. **Lossless recall by ID** (ACM/MemGPT disk tier) — append-only archive, `recall:[start,end]`.

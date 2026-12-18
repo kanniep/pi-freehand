@@ -77,6 +77,12 @@ export const TARGET_POST_PRUNE_RATIO = SOFT_OVERRIDE != null ? SOFT_OVERRIDE * (
 export const HARD_GATE_RATIO = SOFT_OVERRIDE != null ? SOFT_OVERRIDE * (0.20 / 0.15) : 0.20;
 export const OVER_BUDGET_GRACE_TURNS = 3;
 
+function formatRatioPctLabel(ratio: number): string {
+	return `${Math.round(ratio * 1000) / 10}%`;
+}
+const SOFT_PCT_LABEL = formatRatioPctLabel(SOFT_BUDGET_RATIO);
+const HARD_PCT_LABEL = formatRatioPctLabel(HARD_GATE_RATIO);
+
 const PROTECTED_TAIL_CHARS = 96_000; // ~24k tokens Hot Tail (CADOC T_hot) kept raw & untouched
 const MIN_PROTECTED_TAIL_ENTRIES = 6;
 const MAX_PRESERVED_SUMMARY_TOKENS = 18_000; // AgentFold multi-scale rollup cap for stacked summaries
@@ -228,6 +234,7 @@ function isAlreadyCondensedSingleSummary(chunk: ActiveEntry[]): boolean {
 }
 
 export interface ModelCostLike {
+	id?: string;
 	provider?: string;
 	api?: string;
 	cost?: {
@@ -238,7 +245,8 @@ export interface ModelCostLike {
 }
 
 /**
- * Head-snapshot implicit KV caches (Google Gemini / Vertex / Gemini CLI):
+ * Head-snapshot implicit KV caches (Google Gemini / Vertex / Gemini CLI, including
+ * OpenAI-compatible proxy wrappers such as OpenRouter / LiteLLM serving Gemini IDs):
  * Live provider billing shows ANY mutation behind the previous call's prompt head
  * collapses `cacheRead` back to static `system + tools` (~2-3k tokens) rather than
  * partial-matching Longest-Common-Prefix (LCP) up to the edit offset. Every edit
@@ -248,7 +256,8 @@ export interface ModelCostLike {
 export function isHeadSnapshotCacheModel(model?: ModelCostLike | null): boolean {
 	const p = (model?.provider ?? "").toLowerCase();
 	const a = (model?.api ?? "").toLowerCase();
-	return p.startsWith("google") || a.startsWith("google");
+	const id = (model?.id ?? "").toLowerCase();
+	return p.startsWith("google") || a.startsWith("google") || id.includes("gemini");
 }
 
 const DEFAULT_CACHE_PENALTY_FACTOR = (1 - CACHE_DISCOUNT_RATIO) / CACHE_DISCOUNT_RATIO; // 9x at c = 0.10
@@ -677,11 +686,11 @@ export function buildOpportunisticNote(
 	if (!coldCache && bulkyTotalTokens < minBulky) return null;
 	const discountLabel = (Math.round((opts?.cacheDiscount ?? CACHE_DISCOUNT_RATIO) * 100) / 100).toString() + "x";
 	const nag = noticeCount >= 3
-		? " (notice #" + String(noticeCount) + ": the CURATE GATE will force a fold at 15% regardless — folding the suggested batch now is cheaper than waiting)"
+		? " (notice #" + String(noticeCount) + ": the CURATE GATE will force a fold at " + SOFT_PCT_LABEL + " regardless — folding the suggested batch now is cheaper than waiting)"
 		: "";
 	if (coldCache) {
 		return (
-			"[m] opportunistic (below gate, cold-cache free-fold window): prefix cache just re-primed/switched, so folding now adds ~0 extra cache-bust cost (" +
+			"[m] opportunistic (below gate, cold-cache free-fold window): prefix cache inactive across consecutive turns, so folding now adds ~0 extra cache-bust cost (" +
 			plan.landmarks +
 			"); optional compact_context(" + plan.suggestedCallArg + ")" + nag
 		);
@@ -729,10 +738,10 @@ export function isCompactingToolCall(toolName: string, input: unknown): boolean 
  */
 export function buildTranscriptSection(transcriptPath: string): string {
 	return [
-		"Working-memory budget: target <=15% of window (shown in [m] as ctx X/Y-bud). Transcript edits invalidate cached prefix state:",
-		"- Sawtooth batch discipline: do NOT run warm below-budget [id,id] nibbles unless [m] explicitly recommends one; wait until >=15% (!) (or a cold-cache free-fold notice) and fold completed prefix work up to the hot tail in ONE batch following [m]'s suggested call.",
+		`Working-memory budget: target <=${SOFT_PCT_LABEL} of window (shown in [m] as ctx X/Y-bud). Transcript edits invalidate cached prefix state:`,
+		`- Sawtooth batch discipline: do NOT run warm below-budget [id,id] nibbles unless [m] explicitly recommends one; wait until >=${SOFT_PCT_LABEL} (!) and fold completed prefix work up to the hot tail in ONE batch following [m]'s suggested call.`,
 		"- Summaries must keep 4 anchors: file paths/symbols, decisions/findings, verified test/exit status, and next step (including any standing session rules). Raw entries stay archived on disk; recall losslessly anytime via compact_context({recall:[start,end], grep?}).",
-		"- At ! (>=15%), prepend await tools.compact_context(...) in your next codemode call (0 extra turns); after 3 uncurated turns >=15% (or >=20% !!), non-curating calls pause.",
+		`- At ! (>=${SOFT_PCT_LABEL}), prepend await tools.compact_context(...) in your next codemode call (0 extra turns); after 3 uncurated turns >=${SOFT_PCT_LABEL} (or >=${HARD_PCT_LABEL} !!), non-curating calls pause.`,
 		`Backing log (JSONL, integer "id" per line): ${transcriptPath}`,
 	].join("\n");
 }
@@ -795,9 +804,9 @@ export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOption
 	const shaveStr = formatCompactTokens(excessTok);
 	const esc = resolved.escalationNote ? "\n" + resolved.escalationNote : "";
 	if (gateActive) {
-		return `${line}\n[m] CURATE GATE (target <15%, shave ~${shaveStr})${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) first${esc}`;
+		return `${line}\n[m] CURATE GATE (target <${SOFT_PCT_LABEL}, shave ~${shaveStr})${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) first${esc}`;
 	}
-	return `${line}\n[m] OVER 15% (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) in next call (0 extra turns)${esc}`;
+	return `${line}\n[m] OVER ${SOFT_PCT_LABEL} (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) in next call (0 extra turns)${esc}`;
 }
 
 const SingleEditSchema = Type.Object({
@@ -889,13 +898,15 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let lastGateRecovery: { turn: number; ratioAfter: number } | null = null;
 	let lastCuratedTurn: number | null = null;
 	let opportunisticNotices = 0;
-	let pendingModelSwitchFreeFold = false;
+	let consecutiveColdMissTurns = 0;
+	let justSwitchedModel = false;
 	let observedHeadSnapshotCache = false;
 	let stagedPreservedPrefixToks = 0;
 	let checkPostEditCacheToks = 0;
 
 	function useHeadSnapshotCache(model?: ModelCostLike | null): boolean {
-		return observedHeadSnapshotCache || isHeadSnapshotCacheModel(model);
+		const persisted = manager !== null && isNativeBridge(manager) && manager.observedHeadSnapshotCache;
+		return observedHeadSnapshotCache || persisted || isHeadSnapshotCacheModel(model);
 	}
 
 	function resetGateState(): void {
@@ -906,7 +917,8 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		lastBlockedTurn = null;
 		lastGateRecovery = null;
 		lastCuratedTurn = null;
-		pendingModelSwitchFreeFold = false;
+		consecutiveColdMissTurns = 0;
+		justSwitchedModel = false;
 		observedHeadSnapshotCache = false;
 		stagedPreservedPrefixToks = 0;
 		checkPostEditCacheToks = 0;
@@ -918,6 +930,93 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		lastBlockedTurn = null;
 		lastCuratedTurn = currentTurn;
 		graceUntilTurn = currentTurn + POST_EDIT_GRACE_TURNS;
+	}
+
+	function evaluateTurnEndStatus(
+		meta: SawtoothMeta,
+		entries: ActiveEntry[],
+		idSpan: [number, number],
+		didEdit: boolean,
+		hadStagedEdit: boolean,
+		assistant: AssistantMessage,
+		model?: ModelCostLike | null,
+	): string {
+		const ratio = getContextFillRatio(meta);
+		const overSoft = ratio !== null && ratio >= SOFT_BUDGET_RATIO;
+		if (!overSoft) {
+			turnsOverSoftBudget = 0;
+		} else if (!didEdit && !hadStagedEdit) {
+			turnsOverSoftBudget += 1;
+		}
+
+		const ctxTok = meta.contextEstimate ?? meta.lastContextTokens;
+		const targetTok = Math.round((meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
+		const excessTok = Math.max(4_000, ctxTok - targetTok);
+		const penaltyFactor = computeCachePenaltyFactor(model);
+		const headSnapshotCache = useHeadSnapshotCache(model);
+		const postEditCooldown = lastCuratedTurn !== null && meta.turn - lastCuratedTurn <= 3;
+		const isModelSwitchPrime = justSwitchedModel;
+		justSwitchedModel = false;
+		const promptToks = (assistant.usage?.input ?? 0) + (assistant.usage?.cacheRead ?? 0);
+		const turnWasUncached =
+			!isModelSwitchPrime &&
+			!didEdit &&
+			!hadStagedEdit &&
+			!postEditCooldown &&
+			promptToks >= 40_000 &&
+			(assistant.usage?.cacheRead ?? 0) < promptToks * 0.25;
+		consecutiveColdMissTurns = turnWasUncached ? consecutiveColdMissTurns + 1 : 0;
+		// A single cold miss (post-idle TTL expiry) ALREADY re-primed the prefix cache during prefill
+		// (sunk cost), so its forward-looking rebuild penalty is STILL `penaltyFactor` (NOT 0). However,
+		// observing a real TTL expiry signals an interactive human-paced session where future idle
+		// pauses are likely, so we allow a sawtooth-fold check on head-snapshot models ONLY when it
+		// passes strict forward-looking break-even (R* <= 15t & >=12k bulky). Only >=2 consecutive
+		// uncached turns (caching genuinely inactive on backend) get `coldCache = true` (penaltyFactor = 0).
+		const coldCache = consecutiveColdMissTurns >= 2;
+		const allowBelowGateCheck = !headSnapshotCache || coldCache || turnWasUncached;
+		const inPostEditCooldown = !coldCache && postEditCooldown;
+		const plan = overSoft
+			? planSurgicalCuration(entries, excessTok, { penaltyFactor, headSnapshotCache })
+			: null;
+		let statusLine = formatMeterWithFill(meta, {
+			idSpan,
+			nudge: overSoft,
+			turnsOverSoftBudget,
+			landmarks: plan?.landmarks,
+			suggestedCallArg: plan?.suggestedCallArg,
+			escalationNote: overSoft ? (buildGateEscalationNote(lastGateRecovery, meta.turn) ?? undefined) : undefined,
+		});
+		if (
+			!overSoft &&
+			!inPostEditCooldown &&
+			allowBelowGateCheck &&
+			ratio !== null &&
+			ratio >= SOFT_BUDGET_RATIO * 0.5
+		) {
+			const surgicalOppPlan = planSurgicalCuration(entries, 6_000, {
+				penaltyFactor,
+				headSnapshotCache,
+			});
+			const oppPlan =
+				!coldCache && surgicalOppPlan.regime === "tail-surgical"
+					? surgicalOppPlan
+					: planSurgicalCuration(entries, excessTok, {
+							penaltyFactor: coldCache ? 0 : penaltyFactor,
+							headSnapshotCache,
+						});
+			const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
+			const note = buildOpportunisticNote(oppPlan, bulkyTotal, opportunisticNotices + 1, {
+				coldCache,
+				cacheDiscount: computeEffectiveCacheDiscount(model),
+			});
+			if (note) {
+				opportunisticNotices += 1;
+				statusLine += "\n" + note;
+			}
+		} else if (overSoft || ratio === null || ratio < SOFT_BUDGET_RATIO * 0.5) {
+			opportunisticNotices = 0;
+		}
+		return statusLine;
 	}
 
 	function ensureManager(ctx: ExtensionContext, loadFromDisk = false): SawtoothBackend {
@@ -1135,10 +1234,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			headSnapshotCache: useHeadSnapshotCache(ctx.model),
 		});
 		const escalation = buildGateEscalationNote(lastGateRecovery, m.meta.turn);
-		const pct = formatFillPercent(ratio) ?? ">=15%";
+		const pct = formatFillPercent(ratio) ?? `>=${SOFT_PCT_LABEL}`;
 		const why = overCeiling
-			? `${formatCompactTokens(ctxTok)} (${pct} of ${formatCompactTokens(winTok)}) reached the 20% ceiling (15% budget = ${formatCompactTokens(budTok)})`
-			: `${formatCompactTokens(ctxTok)} (${pct} of ${formatCompactTokens(winTok)}) exceeded the 15% working budget (${formatCompactTokens(budTok)}) for ${turnsOverSoftBudget} turns without curation`;
+			? `${formatCompactTokens(ctxTok)} (${pct} of ${formatCompactTokens(winTok)}) reached the ${HARD_PCT_LABEL} ceiling (${SOFT_PCT_LABEL} budget = ${formatCompactTokens(budTok)})`
+			: `${formatCompactTokens(ctxTok)} (${pct} of ${formatCompactTokens(winTok)}) exceeded the ${SOFT_PCT_LABEL} working budget (${formatCompactTokens(budTok)}) for ${turnsOverSoftBudget} turns without curation`;
 		const action =
 			event.toolName === "codemode"
 				? `Prepend at the top of your codemode script (0 extra turns): await tools.compact_context(${plan.suggestedCallArg});`
@@ -1182,7 +1281,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("model_select", (event) => {
-		pendingModelSwitchFreeFold = true;
+		// Mark the upcoming turn as a model-switch prime so its expected 0-cacheRead prefill
+		// is not misclassified in turn_end as a user-idle TTL expiry.
+		justSwitchedModel = true;
 		// Grant 1 turn of grace on model downsize (e.g. 1M -> 200k) so the agent receives
 		// an updated [m] meter & suggestedCallArg before CURATE GATE blocks tool calls.
 		if (manager) {
@@ -1287,6 +1388,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			if (checkPostEditCacheToks >= 15_000) {
 				if ((assistant.usage?.cacheRead ?? 0) < checkPostEditCacheToks * 0.25) {
 					observedHeadSnapshotCache = true;
+					currentManager.markObservedHeadSnapshotCache();
 				}
 				checkPostEditCacheToks = 0;
 			}
@@ -1298,79 +1400,18 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				const ratioAfter = getContextFillRatio(currentManager.meta);
 				lastGateRecovery = ratioAfter !== null ? { turn: currentManager.meta.turn, ratioAfter } : null;
 				opportunisticNotices = 0;
+				consecutiveColdMissTurns = 0;
 			}
 
-			const ratio = getContextFillRatio(currentManager.meta);
-			const overSoft = ratio !== null && ratio >= SOFT_BUDGET_RATIO;
-			if (!overSoft) {
-				turnsOverSoftBudget = 0;
-			} else if (!appliedEdit && !hadStagedEdit) {
-				turnsOverSoftBudget += 1;
-			}
-
-			const firstId = activeEntries[0]?.id ?? 0;
-			const lastId = activeEntries[activeEntries.length - 1]?.id ?? firstId;
-			const ctxTok = currentManager.meta.contextEstimate ?? currentManager.meta.lastContextTokens;
-			const targetTok = Math.round((currentManager.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
-			const excessTok = Math.max(4_000, ctxTok - targetTok);
-			const penaltyFactor = computeCachePenaltyFactor(ctx.model);
-			const headSnapshotCache = useHeadSnapshotCache(ctx.model);
-			const postEditCooldown = lastCuratedTurn !== null && currentManager.meta.turn - lastCuratedTurn <= 3;
-			const promptToks = (assistant.usage?.input ?? 0) + (assistant.usage?.cacheRead ?? 0);
-			const naturalColdCacheMiss =
-				!appliedEdit &&
-				!hadStagedEdit &&
-				!postEditCooldown &&
-				promptToks >= 40_000 &&
-				(assistant.usage?.cacheRead ?? 0) < promptToks * 0.25;
-			const coldCache = pendingModelSwitchFreeFold || naturalColdCacheMiss;
-			pendingModelSwitchFreeFold = false;
-			const inPostEditCooldown = !coldCache && postEditCooldown;
-			const plan = overSoft
-				? planSurgicalCuration(activeEntries, excessTok, { penaltyFactor, headSnapshotCache })
-				: null;
-			let statusLine = formatMeterWithFill(currentManager.meta, {
-				idSpan: [firstId, lastId],
-				nudge: overSoft,
-				turnsOverSoftBudget,
-				landmarks: plan?.landmarks,
-				suggestedCallArg: plan?.suggestedCallArg,
-				escalationNote: overSoft
-					? (buildGateEscalationNote(lastGateRecovery, currentManager.meta.turn) ?? undefined)
-					: undefined,
-			});
-			if (
-				!overSoft &&
-				!inPostEditCooldown &&
-				(!headSnapshotCache || coldCache) &&
-				ratio !== null &&
-				ratio >= SOFT_BUDGET_RATIO * 0.5
-			) {
-				// Probe near-tail Tier 0 / tail-surgical outlier eviction first (sized to 6k single-outlier floor);
-				// fall back to full excessTok sawtooth plan when no cheap tail outlier exists.
-				const surgicalOppPlan = planSurgicalCuration(activeEntries, 6_000, {
-					penaltyFactor,
-					headSnapshotCache,
-				});
-				const oppPlan =
-					!coldCache && surgicalOppPlan.regime === "tail-surgical"
-						? surgicalOppPlan
-						: planSurgicalCuration(activeEntries, excessTok, {
-								penaltyFactor: coldCache ? 0 : penaltyFactor,
-								headSnapshotCache,
-							});
-				const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
-				const note = buildOpportunisticNote(oppPlan, bulkyTotal, opportunisticNotices + 1, {
-					coldCache,
-					cacheDiscount: computeEffectiveCacheDiscount(ctx.model),
-				});
-				if (note) {
-					opportunisticNotices += 1;
-					statusLine += "\n" + note;
-				}
-			} else if (overSoft || ratio === null || ratio < SOFT_BUDGET_RATIO * 0.5) {
-				opportunisticNotices = 0;
-			}
+			const statusLine = evaluateTurnEndStatus(
+				currentManager.meta,
+				activeEntries,
+				[activeEntries[0]?.id ?? 0, activeEntries[activeEntries.length - 1]?.id ?? (activeEntries[0]?.id ?? 0)],
+				Boolean(appliedEdit),
+				hadStagedEdit,
+				assistant,
+				ctx.model,
+			);
 
 			const drafts = currentManager.finalizeTurnEnd(event, statusLine, appliedEdit);
 			if (canEmitBoundary && drafts.length > 0) {
@@ -1411,82 +1452,38 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		}
 
 		recordTurnUsage(legacy.meta, assistant.usage, ctx.model?.contextWindow ?? null);
+		if (checkPostEditCacheToks >= 15_000) {
+			if ((assistant.usage?.cacheRead ?? 0) < checkPostEditCacheToks * 0.25) {
+				observedHeadSnapshotCache = true;
+			}
+			checkPostEditCacheToks = 0;
+		}
 		legacy.markAccepted();
 
 		const editCheck = legacy.detectAndApplyEdits(ctx.model);
 		if (editCheck.applied) {
+			checkPostEditCacheToks = stagedPreservedPrefixToks;
+			stagedPreservedPrefixToks = 0;
 			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
 			recordSuccessfulCuration(legacy.meta.turn);
-		}
-
-		const ratio = getContextFillRatio(legacy.meta);
-		const overSoft = ratio !== null && ratio >= SOFT_BUDGET_RATIO;
-		if (!overSoft) {
-			turnsOverSoftBudget = 0;
-		} else if (!editCheck.applied && !hadStagedEdit) {
-			turnsOverSoftBudget += 1;
+			const ratioAfter = getContextFillRatio(legacy.meta);
+			lastGateRecovery = ratioAfter !== null ? { turn: legacy.meta.turn, ratioAfter } : null;
+			opportunisticNotices = 0;
+			consecutiveColdMissTurns = 0;
 		}
 
 		const activeBeforeTurn = legacy.getActiveEntries(ctx.model);
 		const firstId = activeBeforeTurn[0]?.id ?? legacy.meta.nextEntryId;
 		const lastId = legacy.meta.nextEntryId + event.toolResults.length;
-		const ctxTok = legacy.meta.contextEstimate ?? legacy.meta.lastContextTokens;
-		const targetTok = Math.round((legacy.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
-		const excessTok = Math.max(4_000, ctxTok - targetTok);
-		const penaltyFactor = computeCachePenaltyFactor(ctx.model);
-		const headSnapshotCache = useHeadSnapshotCache(ctx.model);
-		const postEditCooldown = lastCuratedTurn !== null && legacy.meta.turn - lastCuratedTurn <= 3;
-		const promptToks = (assistant.usage?.input ?? 0) + (assistant.usage?.cacheRead ?? 0);
-		const naturalColdCacheMiss =
-			!editCheck.applied &&
-			!hadStagedEdit &&
-			!postEditCooldown &&
-			promptToks >= 40_000 &&
-			(assistant.usage?.cacheRead ?? 0) < promptToks * 0.25;
-		const coldCache = pendingModelSwitchFreeFold || naturalColdCacheMiss;
-		pendingModelSwitchFreeFold = false;
-		const inPostEditCooldown = !coldCache && postEditCooldown;
-		const plan = overSoft
-			? planSurgicalCuration(activeBeforeTurn, excessTok, { penaltyFactor, headSnapshotCache })
-			: null;
-		let statusLine = formatMeterWithFill(legacy.meta, {
-			idSpan: [firstId, lastId],
-			nudge: overSoft,
-			turnsOverSoftBudget,
-			landmarks: plan?.landmarks,
-			suggestedCallArg: plan?.suggestedCallArg,
-			escalationNote: overSoft ? (buildGateEscalationNote(lastGateRecovery, legacy.meta.turn) ?? undefined) : undefined,
-		});
-		if (
-			!overSoft &&
-			!inPostEditCooldown &&
-			(!headSnapshotCache || coldCache) &&
-			ratio !== null &&
-			ratio >= SOFT_BUDGET_RATIO * 0.5
-		) {
-			const surgicalOppPlan = planSurgicalCuration(activeBeforeTurn, 6_000, {
-				penaltyFactor,
-				headSnapshotCache,
-			});
-			const oppPlan =
-				!coldCache && surgicalOppPlan.regime === "tail-surgical"
-					? surgicalOppPlan
-					: planSurgicalCuration(activeBeforeTurn, excessTok, {
-							penaltyFactor: coldCache ? 0 : penaltyFactor,
-							headSnapshotCache,
-						});
-			const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
-			const note = buildOpportunisticNote(oppPlan, bulkyTotal, opportunisticNotices + 1, {
-				coldCache,
-				cacheDiscount: computeEffectiveCacheDiscount(ctx.model),
-			});
-			if (note) {
-				opportunisticNotices += 1;
-				statusLine += "\n" + note;
-			}
-		} else if (overSoft || ratio === null || ratio < SOFT_BUDGET_RATIO * 0.5) {
-			opportunisticNotices = 0;
-		}
+		const statusLine = evaluateTurnEndStatus(
+			legacy.meta,
+			activeBeforeTurn,
+			[firstId, lastId],
+			Boolean(editCheck.applied),
+			hadStagedEdit,
+			assistant,
+			ctx.model,
+		);
 		legacy.appendTurn(assistant, event.toolResults, statusLine);
 
 		if (!legacy.meta.editedPending) legacy.markAccepted();

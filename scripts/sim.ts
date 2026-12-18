@@ -73,6 +73,8 @@ export interface SimModelSpec {
 	contextWindow: number;
 	/** True ONLY for APIs billing explicit cache_control writes at 1.25x (Anthropic/Bedrock). */
 	explicitCacheWrite: boolean;
+	/** True for implicit head-snapshot caches (Gemini): any mid-prefix mutation resets cacheRead to static sysBlocks. */
+	headSnapshotCache?: boolean;
 	minPrefixTokens: number;
 	ttlMs: number;
 	/** Empirical warm-eligible spontaneous miss probability per call (replica/capacity eviction). */
@@ -104,6 +106,7 @@ export const SIM_MODELS: Record<string, SimModelSpec> = {
 		api: "google-generative-ai",
 		contextWindow: 1_048_576,
 		explicitCacheWrite: false,
+		headSnapshotCache: true,
 		minPrefixTokens: 1_024,
 		ttlMs: 300_000,
 		spontaneousMissProb: 0.0172,
@@ -115,6 +118,7 @@ export const SIM_MODELS: Record<string, SimModelSpec> = {
 		api: "google-generative-ai",
 		contextWindow: 1_048_576,
 		explicitCacheWrite: false,
+		headSnapshotCache: true,
 		minPrefixTokens: 1_024,
 		ttlMs: 300_000,
 		spontaneousMissProb: 0.0088,
@@ -126,6 +130,7 @@ export const SIM_MODELS: Record<string, SimModelSpec> = {
 		api: "google-generative-ai",
 		contextWindow: 1_048_576,
 		explicitCacheWrite: false,
+		headSnapshotCache: true,
 		minPrefixTokens: 1_024,
 		ttlMs: 300_000,
 		spontaneousMissProb: 0.025,
@@ -137,6 +142,7 @@ export const SIM_MODELS: Record<string, SimModelSpec> = {
 		api: "google-generative-ai",
 		contextWindow: 1_048_576,
 		explicitCacheWrite: false,
+		headSnapshotCache: true,
 		minPrefixTokens: 2_048,
 		ttlMs: 300_000,
 		spontaneousMissProb: 0.0148,
@@ -232,7 +238,8 @@ export function buildChainedBlockHashes(
 	wireMessages: readonly unknown[],
 	charsPerToken: number,
 	staticSysOverheadTokens: number,
-): { hashes: string[]; totalTokens: number } {
+	checkPrefixMsgCount?: number,
+): { hashes: string[]; sysBlocks: number; totalTokens: number; prefixDigest: string | null; fullDigest: string } {
 	const blockChars = Math.max(64, Math.round(KV_CACHE_BLOCK_TOKENS * charsPerToken));
 	const hashes: string[] = [];
 	let prevHash = "SEED";
@@ -245,8 +252,12 @@ export function buildChainedBlockHashes(
 		hashes.push(prevHash);
 	}
 	let carry = "S".repeat(Math.round((sysTokens - sysBlocks * KV_CACHE_BLOCK_TOKENS) * charsPerToken));
+	let prefixDigest: string | null = checkPrefixMsgCount === 0
+		? createHash("sha1").update(prevHash + "|TAIL|" + carry).digest("hex").slice(0, 16)
+		: null;
 
-	for (const m of wireMessages) {
+	for (let idx = 0; idx < wireMessages.length; idx++) {
+		const m = wireMessages[idx];
 		const chunk = carry + "\n<<MSG>>" + JSON.stringify(m);
 		let offset = 0;
 		while (offset + blockChars <= chunk.length) {
@@ -256,14 +267,20 @@ export function buildChainedBlockHashes(
 			offset += blockChars;
 		}
 		carry = chunk.slice(offset);
+		if (checkPrefixMsgCount !== undefined && idx === checkPrefixMsgCount - 1) {
+			prefixDigest = createHash("sha1").update(prevHash + "|TAIL|" + carry).digest("hex").slice(0, 16);
+		}
 	}
 
+	const fullDigest = createHash("sha1").update(prevHash + "|TAIL|" + carry).digest("hex").slice(0, 16);
 	const tailTokens = Math.ceil(carry.length / charsPerToken);
-	return { hashes, totalTokens: hashes.length * KV_CACHE_BLOCK_TOKENS + tailTokens };
+	return { hashes, sysBlocks, totalTokens: hashes.length * KV_CACHE_BLOCK_TOKENS + tailTokens, prefixDigest, fullDigest };
 }
 
 interface CachedPrefix {
 	hashes: string[];
+	msgCount: number;
+	fullDigest: string;
 	lastAccessMs: number;
 }
 
@@ -295,11 +312,16 @@ export class KvPrefixCacheSimulator {
 		const cpt = opts?.charsPerTokenOverride ?? DEFAULT_CHARS_PER_TOKEN;
 		const sysTok = opts?.staticSysOverheadTokens ?? DEFAULT_SYS_OVERHEAD_TOKENS;
 		const nowMs = opts?.nowMs ?? 1_700_000_000_000;
-		const { hashes, totalTokens } = buildChainedBlockHashes(systemPrompt, messages, cpt, sysTok);
-		const totalInputTokens = totalTokens;
-
 		const key = model.provider + ":" + model.id;
 		const prev = this.prefixes.get(key);
+		const { hashes, sysBlocks, totalTokens, prefixDigest, fullDigest } = buildChainedBlockHashes(
+			systemPrompt,
+			messages,
+			cpt,
+			sysTok,
+			prev?.msgCount,
+		);
+		const totalInputTokens = totalTokens;
 		// Explicit cache_control (Anthropic/Bedrock) has a real wall-clock TTL (~5 min).
 		// Implicit KV caching (Gemini/Qwen/GLM) is best-effort and persists opportunistically:
 		// fleet traces show >300s gaps still hit ~98% (median), so eviction is modeled via the
@@ -326,6 +348,12 @@ export class KvPrefixCacheSimulator {
 			const limit = Math.min(prev.hashes.length, hashes.length);
 			while (matchedBlocks < limit && prev.hashes[matchedBlocks] === hashes[matchedBlocks]) {
 				matchedBlocks++;
+			}
+			if (model.headSnapshotCache) {
+				const isPureAppend = messages.length >= prev.msgCount && prefixDigest === prev.fullDigest;
+				if (!isPureAppend) {
+					matchedBlocks = Math.min(matchedBlocks, sysBlocks);
+				}
 			}
 		}
 
@@ -362,7 +390,7 @@ export class KvPrefixCacheSimulator {
 		const costOutput = (output / 1_000_000) * rates.output;
 
 		if (totalInputTokens >= model.minPrefixTokens) {
-			this.prefixes.set(key, { hashes, lastAccessMs: nowMs });
+			this.prefixes.set(key, { hashes, msgCount: messages.length, fullDigest, lastAccessMs: nowMs });
 		}
 
 		return {
@@ -674,6 +702,8 @@ export async function runSimulation(opts: {
 	policy: AgentPolicyName;
 	steps: readonly WorkloadStep[];
 	initialModel?: string;
+	initialModelSpec?: SimModelSpec;
+	extensionFactory?: (pi: any) => void;
 	rootDir?: string;
 	keepFiles?: boolean;
 	seed?: number;
@@ -700,7 +730,7 @@ export async function runSimulation(opts: {
 	const cwd = join(root, "workspace");
 	const sessDir = join(root, "agent", "sessions", "--workspace--");
 	let sm = SessionManager.create(cwd, sessDir);
-	let currentModel: SimModelSpec = resolveSimModel(opts.initialModel ?? "qwen4-max");
+	let currentModel: SimModelSpec = opts.initialModelSpec ?? resolveSimModel(opts.initialModel ?? "qwen4-max");
 	const kv = new KvPrefixCacheSimulator();
 
 	let handlers = new Map<string, Array<(...args: any[]) => any>>();
@@ -729,7 +759,7 @@ export async function runSimulation(opts: {
 			registerTool(def: any) { toolsMap.set(def.name, def); },
 			appendEntry(customType: string, data?: unknown) { sm.appendCustomEntry(customType, data); },
 		};
-		sawtoothExtension(pi as any);
+		(opts.extensionFactory ?? sawtoothExtension)(pi as any);
 	}
 
 	async function emit(event: string, payload: any) {

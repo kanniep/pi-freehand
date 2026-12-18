@@ -159,6 +159,31 @@ describe("KV-prefix cache physics (calibrated provider billing)", () => {
 		assert.deepEqual(a, b, "seeded RNG must reproduce identical miss sequence");
 		assert.ok(a.filter(Boolean).length >= 5, "glm 8.85% over ~299 warm calls must yield several misses");
 	});
+
+	it("models head-snapshot cache invalidation on Gemini (append hits full prefix; mid-prefix edit resets to static sysBlocks)", () => {
+		const sysPhys = { charsPerTokenOverride: 4, staticSysOverheadTokens: 2048, stochasticEviction: false } as const;
+		const m1 = mkMsg(24000); // ~6k tok
+		const m2 = mkMsg(24000); // ~6k tok
+		const m3 = mkMsg(12000); // ~3k tok
+
+		const kvGem = new KvPrefixCacheSimulator();
+		const gem = SIM_MODELS["gemini-4-neon"]!;
+		kvGem.evaluateCall(gem, "SYS", [m1, m2], sysPhys);
+		const gemAppend = kvGem.evaluateCall(gem, "SYS", [m1, m2, m3], sysPhys);
+		assert.ok(gemAppend.usage.cacheRead >= 13_000, `pure append on Gemini must hit full prefix, got ${gemAppend.usage.cacheRead}`);
+
+		// Mutate m2 in-place (simulating [id,id] observation mask behind head): Gemini collapses to static ~2048 sys head
+		const gemEdit = kvGem.evaluateCall(gem, "SYS", [m1, mkMsg(1000), m3], sysPhys);
+		assert.equal(gemEdit.usage.cacheRead, 2048, `mid-prefix edit on Gemini head-snapshot must collapse to static sys head, got ${gemEdit.usage.cacheRead}`);
+
+		// Contrast with LCP model (qwen4-max): keeps m1 (~6k + 2k sys = ~8k) cached!
+		const kvLcp = new KvPrefixCacheSimulator();
+		const lcp = SIM_MODELS["qwen4-max"]!;
+		kvLcp.evaluateCall(lcp, "SYS", [m1, m2], sysPhys);
+		kvLcp.evaluateCall(lcp, "SYS", [m1, m2, m3], sysPhys);
+		const lcpEdit = kvLcp.evaluateCall(lcp, "SYS", [m1, mkMsg(1000), m3], sysPhys);
+		assert.ok(lcpEdit.usage.cacheRead >= 7_500, `LCP cache must retain m1 prefix before edit point, got ${lcpEdit.usage.cacheRead}`);
+	});
 });
 
 describe("Phase 0 hindcast validation against REAL provider invoices", () => {

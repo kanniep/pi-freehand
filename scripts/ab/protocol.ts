@@ -149,6 +149,8 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 	let turns = 0, toolCalls = 0, toolErrors = 0, retries = 0, aborted = false;
 	let compactCalls = 0, recallCalls = 0, reReadCalls = 0;
 	const seenReads = new Set<string>();
+	const pendingCompactById = new Map<string, "recall" | "compact">();
+	const pendingCompactQueue: Array<"recall" | "compact"> = [];
 	let endedAt = meta.startedAt;
 	let pendingReason = "threshold";
 
@@ -174,8 +176,12 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 			case "turn_end": turns++; break;
 			case "tool_execution_start": {
 				if (ev.toolName === "compact_context") {
-					if (Array.isArray(ev.args?.recall)) recallCalls++;
-					else compactCalls++;
+					const kind = Array.isArray(ev.args?.recall) ? "recall" : "compact";
+					if (typeof ev.toolCallId === "string" && ev.toolCallId.length > 0) {
+						pendingCompactById.set(ev.toolCallId, kind);
+					} else {
+						pendingCompactQueue.push(kind);
+					}
 				} else if (ev.toolName === "read" && typeof ev.args?.path === "string") {
 					const norm = ev.args.path.replace(/^\.\//, "") + "#" + String(ev.args.offset ?? 1);
 					if (seenReads.has(norm)) reReadCalls++;
@@ -183,7 +189,22 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 				}
 				break;
 			}
-			case "tool_execution_end": toolCalls++; if (ev.isError) toolErrors++; break;
+			case "tool_execution_end": {
+				toolCalls++;
+				if (ev.isError) toolErrors++;
+				let kind: "recall" | "compact" | undefined;
+				if (typeof ev.toolCallId === "string" && pendingCompactById.has(ev.toolCallId)) {
+					kind = pendingCompactById.get(ev.toolCallId);
+					pendingCompactById.delete(ev.toolCallId);
+				} else if (ev.toolName === "compact_context") {
+					kind = pendingCompactQueue.shift() ?? "compact";
+				}
+				if (kind && !ev.isError) {
+					if (kind === "recall") recallCalls++;
+					else compactCalls++;
+				}
+				break;
+			}
 			case "compaction_start": pendingReason = typeof ev.reason === "string" ? ev.reason : "threshold"; break;
 			case "compaction_end": {
 				const r = ev.result;

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { aggregateEvents, createJsonlSplitter, createRng, promptTokens, shuffled, type RunResult, type Usage } from "../scripts/ab/protocol.ts";
 import { maskToolResults } from "../scripts/ab/arms/masking-only.ts";
-import { analyze } from "../scripts/ab/analyze.ts";
+import { analyze, exactSignFlipPOneSided } from "../scripts/ab/analyze.ts";
 import { runExperiment } from "../scripts/ab/runner.ts";
 import { TASKS } from "../scripts/ab/tasks.ts";
 
@@ -107,6 +107,22 @@ describe("A/B paired analysis", () => {
 		const c = rep.comparisons.find((x) => x.arm === "sawtooth")!;
 		assert.equal(c.nonInferior, false);
 		assert.ok(c.solveDeltaPp < -2);
+	});
+	it("computes exact paired sign-flip p-values (p = 1/32 = 0.0313 at N=5, never false 0) and ignores failed compact_context calls", () => {
+		assert.equal(exactSignFlipPOneSided([-1.1, -0.9, -1.4, -0.8, -1.2]), 0.0313);
+		assert.ok(exactSignFlipPOneSided([0.2, 0.1, -0.05, 0.3, 0.15]) > 0.8);
+
+		const evs = [
+			{ type: "tool_execution_start", toolCallId: "tc1", toolName: "compact_context", args: { replaces: [0, 5], summary: "ok" } },
+			{ type: "tool_execution_end", toolCallId: "tc1", toolName: "compact_context", isError: false },
+			{ type: "tool_execution_start", toolCallId: "tc2", toolName: "compact_context", args: { replaces: [99, 100], summary: "bad" } },
+			{ type: "tool_execution_end", toolCallId: "tc2", toolName: "compact_context", isError: true },
+			{ type: "tool_execution_start", toolCallId: "tc3", toolName: "compact_context", args: { recall: [0, 2] } },
+			{ type: "tool_execution_end", toolCallId: "tc3", toolName: "compact_context", isError: false },
+		];
+		const r = aggregateEvents(evs, { taskId: "t", seed: 0, arm: "sawtooth", blockId: "t#0", orderIdx: 0, model: "m", thinking: "off", startedAt: 0, rawEventsFile: null, success: true, successDetail: "ok" });
+		assert.equal(r.compactCalls, 1, "rejected compact_context call must not inflate compactCalls");
+		assert.equal(r.recallCalls, 1);
 	});
 });
 

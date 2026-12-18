@@ -706,7 +706,9 @@ describe("break-even advisory & opportunistic nudge", () => {
 	it("head-snapshot implicit KV-cache mode (Google Gemini) disables [id,id] tail-surgical trims and prices full post-fold context", () => {
 		assert.equal(isHeadSnapshotCacheModel({ provider: "google" }), true);
 		assert.equal(isHeadSnapshotCacheModel({ provider: "google-vertex" }), true);
-		assert.equal(isHeadSnapshotCacheModel({ provider: "anthropic" }), false);
+		assert.equal(isHeadSnapshotCacheModel({ provider: "openrouter", api: "openai-completions", id: "google/gemini-4-neon" }), true);
+		assert.equal(isHeadSnapshotCacheModel({ provider: "litellm", api: "openai-completions", id: "gemini-4-carbon" }), true);
+		assert.equal(isHeadSnapshotCacheModel({ provider: "anthropic", id: "claude-sonnet-4-5" }), false);
 		assert.equal(isHeadSnapshotCacheModel(null), false);
 
 		const staticPrompt = buildTranscriptSection("/tmp/t.jsonl");

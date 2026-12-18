@@ -159,6 +159,15 @@ export class NativeSessionBridge {
 		this.syncFromSession(options.sessionManager);
 	}
 
+	public observedHeadSnapshotCache = false;
+
+	public markObservedHeadSnapshotCache(): void {
+		if (!this.observedHeadSnapshotCache) {
+			this.observedHeadSnapshotCache = true;
+			this.pendingPinsDirty = true;
+		}
+	}
+
 	public get transcriptPath(): string {
 		return this.sm.getSessionFile?.() ?? `${this.sessionDir}/session.jsonl (in-memory)`;
 	}
@@ -199,6 +208,7 @@ export class NativeSessionBridge {
 		const raw: RawIndexedEntry[] = [];
 		const idMap = new Map<string, number>();
 		let persistedPins: Record<string, number> | null = null;
+		let persistedHeadSnapshot = false;
 		let editCount = 0;
 
 		for (const entry of branch) {
@@ -217,9 +227,12 @@ export class NativeSessionBridge {
 					idMap.set(entry.id, intId);
 				}
 			} else if (entry.type === "custom" && entry.customType === NATIVE_PINS_CUSTOM_TYPE) {
-				const data = entry.data as { recallCounts?: Record<string, number> } | undefined;
+				const data = entry.data as { recallCounts?: Record<string, number>; headSnapshotCache?: boolean } | undefined;
 				if (data?.recallCounts && typeof data.recallCounts === "object") {
 					persistedPins = { ...data.recallCounts };
+				}
+				if (data?.headSnapshotCache === true) {
+					persistedHeadSnapshot = true;
 				}
 			} else if (entry.type === "custom" && entry.customType === NATIVE_EDIT_CUSTOM_TYPE) {
 				editCount += 1;
@@ -240,6 +253,8 @@ export class NativeSessionBridge {
 				}
 				this.meta.recallCounts = merged;
 			}
+			this.observedHeadSnapshotCache =
+				persistedHeadSnapshot || (this.pendingPinsDirty && this.observedHeadSnapshotCache);
 			this.meta.transcriptEdits = editCount;
 
 			// Hydrate usage counters from branch history on startup, /reload, or /tree jump.
@@ -754,10 +769,12 @@ export class NativeSessionBridge {
 		const savedBatches = [...this.pendingBatches];
 		const savedPinsDirty = this.pendingPinsDirty;
 		const savedPins = this.meta.recallCounts ? { ...this.meta.recallCounts } : undefined;
+		const savedHeadSnapshot = this.observedHeadSnapshotCache;
 		this.syncFromSession(undefined, activeModel);
 		this.pendingBatches = savedBatches;
 		this.pendingPinsDirty = savedPinsDirty;
 		if (savedPins) this.meta.recallCounts = savedPins;
+		if (savedHeadSnapshot) this.observedHeadSnapshotCache = true;
 
 		const activeAfter = this.getActiveEntries(activeModel);
 		let appliedEdit: TranscriptEditEvent | null = null;
@@ -833,11 +850,14 @@ export class NativeSessionBridge {
 			drafts.push(editMetaDraft);
 		}
 
-		if (this.pendingPinsDirty && this.meta.recallCounts) {
+		if (this.pendingPinsDirty && (this.meta.recallCounts || this.observedHeadSnapshotCache)) {
 			const pinDraft: CustomEntryDraft = {
 				type: "custom",
 				customType: NATIVE_PINS_CUSTOM_TYPE,
-				data: { recallCounts: { ...this.meta.recallCounts } },
+				data: {
+					...(this.meta.recallCounts ? { recallCounts: { ...this.meta.recallCounts } } : {}),
+					...(this.observedHeadSnapshotCache ? { headSnapshotCache: true } : {}),
+				},
 			};
 			drafts.push(pinDraft);
 			this.pendingPinsDirty = false;

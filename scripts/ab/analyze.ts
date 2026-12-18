@@ -27,6 +27,38 @@ export interface AnalysisReport {
 const mean = (a: number[]): number => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0);
 const r2 = (x: number): number => Math.round(x * 100) / 100;
 const r3 = (x: number): number => Math.round(x * 1000) / 1000;
+const r4 = (x: number): number => Math.round(x * 10000) / 10000;
+
+/**
+ * Exact paired sign-flip permutation p-value for H0: E[delta] >= 0 vs H1: E[delta] < 0.
+ * Enumerates all 2^N sign assignments when N <= 16 (avoiding small-N bootstrap p=0 artifacts:
+ * at N=5 all-negative blocks, exact p = 1/32 = 0.03125); uses Phipson & Smyth (2010)
+ * (count + 1) / (B + 1) Monte Carlo sign flips when N > 16.
+ */
+export function exactSignFlipPOneSided(deltas: readonly number[], rng?: () => number, B = 10_000): number {
+	const n = deltas.length;
+	if (n === 0) return 1;
+	const obsSum = deltas.reduce((s, x) => s + x, 0);
+	const abs = deltas.map((x) => Math.abs(x));
+	if (n <= 16) {
+		const total = 1 << n;
+		let extreme = 0;
+		for (let mask = 0; mask < total; mask++) {
+			let sum = 0;
+			for (let i = 0; i < n; i++) sum += (mask & (1 << i)) !== 0 ? abs[i]! : -abs[i]!;
+			if (sum <= obsSum + 1e-12) extreme++;
+		}
+		return r4(extreme / total);
+	}
+	const draw = rng ?? createRng(20261218);
+	let extreme = 0;
+	for (let b = 0; b < B; b++) {
+		let sum = 0;
+		for (let i = 0; i < n; i++) sum += draw() < 0.5 ? -abs[i]! : abs[i]!;
+		if (sum <= obsSum + 1e-12) extreme++;
+	}
+	return r4((extreme + 1) / (B + 1));
+}
 
 function binomCdf(k: number, n: number, p: number): number {
 	let sum = 0, logP = Math.log(p), log1p = Math.log(1 - p);
@@ -98,7 +130,7 @@ export function analyze(
 		boot.sort((x, y) => x - y);
 		const lo = boot[Math.floor(0.025 * (B - 1))]!;
 		const hi = boot[Math.floor(0.975 * (B - 1))]!;
-		const pOneSided = r3(boot.filter((x) => x >= 0).length / B);
+		const pOneSided = exactSignFlipPOneSided(deltas, rng, Math.max(B, 10_000));
 		let b = 0, c = 0;
 		for (const x of paired) { if (x.a.success && !x.base.success) b++; else if (!x.a.success && x.base.success) c++; }
 		const n = b + c;
@@ -159,8 +191,10 @@ function main(): void {
 	const argv = process.argv.slice(2);
 	const i = argv.indexOf("--in");
 	const file = i >= 0 && argv[i + 1] ? argv[i + 1]! : "scripts/ab/results.jsonl";
+	const bi = argv.indexOf("--baseline");
+	const baseline = bi >= 0 && argv[bi + 1] ? (argv[bi + 1]! as ArmName) : undefined;
 	const results = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as RunResult);
-	console.log(formatReport(analyze(results)));
+	console.log(formatReport(analyze(results, { baseline })));
 }
 
 if (process.argv[1] && process.argv[1].endsWith("analyze.ts")) main();

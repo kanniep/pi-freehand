@@ -119,7 +119,14 @@ export function fakeEntries(items: Item[]): ActiveEntry[] {
 		});
 }
 
-export function simulate(recs: Rec[], policy: Policy, windowTokens: number, overheadTokens = 0): SimResult {
+export function simulate(
+	recs: Rec[],
+	policy: Policy,
+	windowTokens: number,
+	overheadTokens = 0,
+	opts?: { headSnapshot?: boolean },
+): SimResult {
+	const headSnapshot = Boolean(opts?.headSnapshot);
 	const active: Item[] = [{ key: "sys", tokens: SYSTEM_PROMPT_TOKENS, role: "system", content: "" }];
 	let prev: string[] | null = null;
 	let pending: PatchRecord[] = [];
@@ -178,13 +185,17 @@ export function simulate(recs: Rec[], policy: Policy, windowTokens: number, over
 	const runPlanner = (eager: boolean): void => {
 		const budget = windowTokens * SOFT_BUDGET_RATIO;
 		const ctx = totalTokens();
-		const planFor = () => planSurgicalCuration(fakeEntries(active), Math.max(4_000, ctx - windowTokens * 0.11));
+		const planFor = () =>
+			planSurgicalCuration(fakeEntries(active), Math.max(4_000, ctx - windowTokens * 0.11), {
+				headSnapshotCache: headSnapshot,
+			});
 		if (ctx >= budget) {
 			applyPlanSpans(planFor());
 			return;
 		}
 		if (!eager || ctx < budget * 0.5) return;
-		const plan = planFor();
+		const surgicalProbe = planSurgicalCuration(fakeEntries(active), 6_000, { headSnapshotCache: false });
+		const plan = surgicalProbe.regime === "tail-surgical" ? surgicalProbe : planFor();
 		const bulkyTotal = plan.outputs.reduce((s, o) => s + o.estTokens, 0);
 		if (bulkyTotal >= 12_000) applyPlanSpans(plan);
 	};
@@ -213,10 +224,17 @@ export function simulate(recs: Rec[], policy: Policy, windowTokens: number, over
 				const sizes = new Map(keys.map((k, i) => [k, active[i]!.tokens]));
 				let cached = 0;
 				if (prev) {
-					for (const k of prev) {
-						const sz = sizes.get(k);
-						if (sz === undefined) break;
-						cached += sz;
+					if (headSnapshot) {
+						const isPureAppend = keys.length >= prev.length && prev.every((k, idx) => keys[idx] === k);
+						cached = isPureAppend
+							? prev.reduce((s, k) => s + (sizes.get(k) ?? 0), 0)
+							: SYSTEM_PROMPT_TOKENS;
+					} else {
+						for (const k of prev) {
+							const sz = sizes.get(k);
+							if (sz === undefined) break;
+							cached += sz;
+						}
 					}
 				}
 				const prompt = totalTokens() + overheadTokens;
@@ -258,6 +276,7 @@ function realUncachedTotal(path: string): number {
 }
 
 export function main(): void {
+	const headSnapshot = process.argv.includes("--head-snapshot");
 	const sidFilter = process.argv.slice(2).find((a) => !a.startsWith("--"));
 	const sessions: Array<{ id: string; recs: Rec[]; realU: number; window: number }> = [];
 	for (const base of STORES) {
@@ -277,7 +296,10 @@ export function main(): void {
 		}
 	}
 
-	console.log("Cache model: cost = " + String(CACHE_READ_WEIGHT) + " * cached + 1.0 * uncached (per LLM call)\n");
+	console.log(
+		"Cache model (" + (headSnapshot ? "head-snapshot" : "LCP") + "): cost = " +
+		String(CACHE_READ_WEIGHT) + " * cached + 1.0 * uncached (per LLM call)\n",
+	);
 	const header = ["session", "calls", "full", "actual", "vs full", "planner", "vs full", "eager", "vs full", "immediate", "threshold", "peak full/act", "simU/realU"];
 	const rows: string[][] = [];
 	let totFull = 0;
@@ -294,17 +316,18 @@ export function main(): void {
 		// spread across calls (clamped >= 0). Cross-policy comparisons stay fair because the
 		// same calibrated overhead prices every policy. BENCH_OVERHEAD_TOK forces a flat value.
 		const flat = process.env.BENCH_OVERHEAD_TOK ? Number(process.env.BENCH_OVERHEAD_TOK) : null;
-		const base = simulate(s.recs, "actual", s.window, 0);
+		const simOpts = { headSnapshot };
+		const base = simulate(s.recs, "actual", s.window, 0, simOpts);
 		const overhead =
 			flat !== null && Number.isFinite(flat)
 				? flat
 				: Math.min(5_000, Math.max(0, Math.round((s.realU - base.uncachedTotal) / Math.max(1, base.calls))));
-		const full = simulate(s.recs, "full", s.window, overhead);
-		const actual = simulate(s.recs, "actual", s.window, overhead);
-		const planner = simulate(s.recs, "planner", s.window, overhead);
-		const eager = simulate(s.recs, "eager", s.window, overhead);
-		const immediate = simulate(s.recs, "immediate", s.window, overhead);
-		const threshold = simulate(s.recs, "threshold", s.window, overhead);
+		const full = simulate(s.recs, "full", s.window, overhead, simOpts);
+		const actual = simulate(s.recs, "actual", s.window, overhead, simOpts);
+		const planner = simulate(s.recs, "planner", s.window, overhead, simOpts);
+		const eager = simulate(s.recs, "eager", s.window, overhead, simOpts);
+		const immediate = simulate(s.recs, "immediate", s.window, overhead, simOpts);
+		const threshold = simulate(s.recs, "threshold", s.window, overhead, simOpts);
 		totFull += full.aggCost;
 		totActual += actual.aggCost;
 		totPlanner += planner.aggCost;

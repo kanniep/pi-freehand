@@ -100,8 +100,8 @@ function applyBoundaryDraftsToSessionManager(sm: SessionManager, drafts: Session
 	}
 }
 
-function createRealNativeHarness(cwd: string) {
-	const sm = SessionManager.inMemory(cwd);
+function createRealNativeHarness(cwd: string, existingSm?: SessionManager) {
+	const sm = existingSm ?? SessionManager.inMemory(cwd);
 	const handlers = new Map<string, Array<(...args: any[]) => any>>();
 	const commands = new Map<string, any>();
 	const toolsMap = new Map<string, any>();
@@ -523,6 +523,90 @@ describe("pi-sawtooth v2 Native Pi 1.10 SessionManager DAG integration", () => {
 			assert.match(lastMsgText, /ctx 18\.5k\/157k-bud/);
 			assert.doesNotMatch(lastMsgText, /#0\.\./);
 			assert.equal(hasNativeBranchEdits(h.sm.getBranch()), true);
+		} finally {
+			if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevDir;
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does NOT emit a sunk-cost cold-cache free-fold window after a single re-primed cold miss, only when >=2 consecutive turns are uncached", async () => {
+		const root = mkdtempSync(join(tmpdir(), "sawtooth-v2-cold-"));
+		const prevDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+		try {
+			const h = createRealNativeHarness(root);
+			await h.emit("session_start", { type: "session_start", reason: "startup" });
+			h.sm.appendMessage(makeUserMsg("Milestone 1"));
+			await h.runToolTurn("c_m1", "bash", "A".repeat(80_000), undefined, { input: 25_000, cacheRead: 0 });
+			h.sm.appendMessage(makeUserMsg("Milestone 2"));
+			await h.runToolTurn("c_m2", "bash", "B".repeat(80_000), undefined, { input: 5_000, cacheRead: 45_000 });
+
+			// Single post-idle TTL miss at 90k: prefill ALREADY re-primed the cache -> must NOT nag cold-cache free-fold!
+			h.sm.appendMessage(makeUserMsg("Milestone 3 after coffee break"));
+			await h.runToolTurn("c_m3", "bash", "C".repeat(20_000), undefined, { input: 90_000, cacheRead: 0 });
+			let msgs = h.sm.buildSessionProjection().messages;
+			let tailText = JSON.stringify(msgs[msgs.length - 1]);
+			assert.ok(!tailText.includes("cold-cache free-fold window"), "single re-primed cold miss must not claim ~0 extra cache-bust cost: " + tailText);
+
+			// Second consecutive uncached turn (caching truly disabled/inactive on backend) -> free-fold window IS valid
+			h.sm.appendMessage(makeUserMsg("Milestone 4 on uncached endpoint"));
+			await h.runToolTurn("c_m4", "bash", "D".repeat(20_000), undefined, { input: 95_000, cacheRead: 0 });
+			msgs = h.sm.buildSessionProjection().messages;
+			tailText = JSON.stringify(msgs[msgs.length - 1]);
+			assert.ok(tailText.includes("cold-cache free-fold window"), "2 consecutive uncached turns should expose cold-cache free-fold window: " + tailText);
+		} finally {
+			if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevDir;
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("persists runtime-detected observedHeadSnapshotCache in native sawtooth-pins across extension reload", async () => {
+		const root = mkdtempSync(join(tmpdir(), "sawtooth-v2-hspersist-"));
+		const prevDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+		try {
+			const h1 = createRealNativeHarness(root);
+			// Custom unknown proxy model (not matching google/gemini statically)
+			h1.ctx.model = {
+				id: "custom-proprietary-1m",
+				provider: "acme-proxy",
+				api: "openai-completions",
+				contextWindow: 1_048_576,
+				cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
+			};
+			await h1.emit("session_start", { type: "session_start", reason: "startup" });
+			// Build >25k preserved prefix (#0..#2), then trim a later entry (#5) via [5,5]
+			h1.sm.appendMessage(makeUserMsg("Step 1"));
+			await h1.runToolTurn("c1", "bash", "P".repeat(90_000), undefined, { input: 28_000, cacheRead: 0 });
+			h1.sm.appendMessage(makeUserMsg("Step 2"));
+			await h1.runToolTurn("c2", "bash", "Q".repeat(80_000), undefined, { input: 22_000, cacheRead: 28_000 });
+			h1.sm.appendMessage(makeUserMsg("Step 3"));
+			const compactTool1 = h1.toolsMap.get("compact_context")!;
+			await h1.runToolTurn("c3", "bash", "R".repeat(80_000), async () => {
+				const res = await compactTool1.execute("tc_trim", { replaces: [5, 5] }, undefined, undefined, h1.ctx);
+				assert.ok(!res.isError);
+			}, { input: 20_000, cacheRead: 50_000 });
+
+			// Post-edit call: provider collapses cacheRead to 2,000 (<25% of ~25k preserved prefix) -> detects & persists headSnapshotCache!
+			for (let k = 0; k < 4; k++) {
+				h1.sm.appendMessage(makeUserMsg("Warm step " + k));
+				await h1.runToolTurn("cw_" + k, "bash", "W".repeat(30_000), undefined, {
+					input: k === 0 ? 60_000 : 8_000,
+					cacheRead: k === 0 ? 2_000 : 85_000 + k * 8_000,
+				});
+			}
+
+			// Reload onto a brand-new extension instance sharing the same SessionManager DAG!
+			const h2 = createRealNativeHarness(root, h1.sm);
+			h2.ctx.model = { ...h1.ctx.model };
+			await h2.emit("session_start", { type: "session_start", reason: "reload" });
+			h2.sm.appendMessage(makeUserMsg("Post-reload warm turn at ~100k (>7.5% of 1.05M)"));
+			await h2.runToolTurn("c_after_reload", "bash", "Z".repeat(70_000), undefined, { input: 18_000, cacheRead: 88_000 });
+			const msgs = h2.sm.buildSessionProjection().messages;
+			const lastText = JSON.stringify(msgs[msgs.length - 1]);
+			assert.ok(!lastText.includes("[m] opportunistic"), "persisted headSnapshotCache must suppress warm below-gate opportunistic nags after /reload: " + lastText);
 		} finally {
 			if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevDir;

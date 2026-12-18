@@ -475,7 +475,9 @@ function parseArgs(argv: string[]): RunnerOpts {
 		model: get("--model", process.env.PI_AB_MODEL ?? "gemini-4-neon"), thinking: get("--thinking", "medium"),
 		shuffleSeed: Number(get("--shuffle-seed", "1337")), dryRun: has("--dry-run"),
 		fork: has("--fork") ? get("--fork", "") : undefined, piBin: get("--pi", "pi"),
-		timeoutSec: Number(get("--timeout", "2400")), keep: has("--keep"),
+		// 4800s covers ~2.5 min/milestone providers (qwen4-max: 22 milestones ≈ 55 min);
+		// faster providers (gemini ≈ 20 min) end naturally well before the wall.
+		timeoutSec: Number(get("--timeout", "4800")), keep: has("--keep"),
 		out: get("--out", join(HERE, "results.jsonl")), runsDir: get("--runs-dir", join(HERE, "runs")),
 		rootDir: ROOT, summaryRatio: has("--summary-ratio") ? Number(get("--summary-ratio", "0.15")) : undefined,
 		softBudget: has("--soft-budget") ? Number(get("--soft-budget", "0.012")) : undefined,
